@@ -15,6 +15,7 @@ fmt-check:
 
 clippy:
   cargo clippy --locked --all-features --no-deps --all-targets -- -D warnings
+  cargo clippy --locked -p flux-profiler --no-deps --all-targets -- -D warnings
   cargo clippy --locked -p flux-profiler --features perf,alloc-profile,unpinned-threads,test-util --no-deps --all-targets -- -D warnings
 
 clippy-fix:

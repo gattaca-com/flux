@@ -269,6 +269,9 @@ struct ThreadDrainer {
     /// Retained index of the current top-level frame's open, the truncation
     /// point when the frame closes below the short-frame threshold.
     frame_start: usize,
+    /// Set when an overlapping close splits the current top-level frame, so
+    /// short-frame filtering does not drop the reopened tail in isolation.
+    frame_has_overlap: bool,
     unmatched_closes: u64,
     expected_seq: u64,
     /// Loss totals already reported by earlier dumps; a dump reports the
@@ -287,6 +290,7 @@ impl ThreadDrainer {
             events: EventsData::default(),
             open_ids: Vec::new(),
             frame_start: 0,
+            frame_has_overlap: false,
             unmatched_closes: 0,
             expected_seq: 0,
             dumped_loss: Loss::default(),
@@ -325,11 +329,14 @@ impl ThreadDrainer {
             } else if self.open_ids.last() == Some(&mark.id) {
                 self.open_ids.pop();
                 self.events.push(mark, perf, alloc);
-                if min_frame_ns != 0 && self.open_ids.is_empty() {
-                    self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+                if self.open_ids.is_empty() {
+                    if min_frame_ns != 0 && !self.frame_has_overlap {
+                        self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+                    }
+                    self.frame_has_overlap = false;
                 }
             } else {
-                self.close_overlapping(mark, perf.as_ref(), alloc.as_ref(), clocks, min_frame_ns);
+                self.close_overlapping(mark, perf.as_ref(), alloc.as_ref());
             }
         }
         more
@@ -348,8 +355,6 @@ impl ThreadDrainer {
         mark: Mark,
         perf: Option<&PerfSample>,
         alloc: Option<&AllocSample>,
-        clocks: &SocketClocks,
-        min_frame_ns: u64,
     ) {
         let search_len = self.open_ids.len().saturating_sub(1);
         let Some(pos) = self.open_ids[..search_len].iter().rposition(|&id| id == mark.id) else {
@@ -366,10 +371,8 @@ impl ThreadDrainer {
         self.events.push(mark, perf, alloc);
         self.open_ids.remove(pos);
         if pos == 0 {
-            if min_frame_ns != 0 {
-                self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
-            }
             self.frame_start = self.events.marks.len();
+            self.frame_has_overlap = true;
         }
         for &id in &self.open_ids[pos..] {
             self.events.push(Mark::from_parts(id, mark.ts, true), perf, alloc);
@@ -413,6 +416,7 @@ impl ThreadDrainer {
         while let Some(id) = self.open_ids.pop() {
             self.events.push(Mark::from_parts(id, gap_start_ts, false), last_perf, last_alloc);
         }
+        self.frame_has_overlap = false;
         self.events.push(Mark::from_parts(MISSED_ID, gap_start_ts, true), last_perf, last_alloc);
         self.events.push(Mark::from_parts(MISSED_ID, gap_end_ts, false), perf, alloc);
     }

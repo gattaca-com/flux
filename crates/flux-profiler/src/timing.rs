@@ -156,6 +156,7 @@ impl LazyGuard {
 /// fallbacks where the fast path should emit no marks:
 ///
 /// ```ignore
+/// // e.g. with a parking_lot RwLock (use `.ok()` / `.unwrap()` for std::sync::RwLock):
 /// let guard = flux_profiler::try_or_time(
 ///     "cache::read_contended",
 ///     || lock.try_read(),
@@ -191,7 +192,7 @@ fn run_slow<T>(name: &'static str, slow: impl FnOnce() -> T) -> T {
 #[cfg(not(feature = "disable-profiling"))]
 #[macro_export]
 macro_rules! guard_if {
-    ($cond:expr, $name:expr) => {
+    ($cond:expr, $name:expr $(,)?) => {
         $crate::TimerGuard::__new_if($cond, $name)
     };
 }
@@ -206,10 +207,10 @@ macro_rules! guard_if {
 #[cfg(feature = "disable-profiling")]
 #[macro_export]
 macro_rules! guard_if {
-    ($cond:expr, $name:expr) => {{
+    ($cond:expr, $name:expr $(,)?) => {{
         if false {
-            let _: bool = $cond;
-            let _: &'static str = $name;
+            let _: ::core::primitive::bool = $cond;
+            let _: &'static ::core::primitive::str = $name;
         }
         $crate::TimerGuard::new("")
     }};

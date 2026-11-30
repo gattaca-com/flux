@@ -73,7 +73,8 @@ while let Some(item) = rx.try_recv() {
     handle(item);
 }
 
-// Fast/slow path (always runs `try_fast`; opens a span around `slow` only on `None`):
+// Fast/slow path (always runs `try_fast`; opens a span around `slow` only on `None`;
+// shown with parking_lot::RwLock — use `.ok()` / `.unwrap()` for std::sync::RwLock):
 let locked = try_or_time("cache::read_contended", || lock.try_read(), || lock.read());
 ```
 

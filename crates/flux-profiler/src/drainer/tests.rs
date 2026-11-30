@@ -376,16 +376,17 @@ fn overlapping_closes_split_and_reopen_to_stay_lifo() {
     push(Mark::from_parts(2, 20, true), 200);
     push(Mark::from_parts(99, 25, false), 250); // unmatched close while [1, 2] are open
     push(Mark::from_parts(1, 30, false), 300);
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 0);
+    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 1000);
 
     // Frame 1 completed (with frame 2 split across it); frame 2 stays in-flight
-    // starting at its synthetic reopen so a dump can release frame 1 alone.
+    // starting at its synthetic reopen so a dump can release frame 1 alone, and
+    // short-frame filtering does not drop either half of the overlapping pair.
     assert_eq!(thread.completed_len(), 4);
     assert_eq!(thread.open_ids, [2]);
     assert_eq!(thread.unmatched_closes, 1);
 
     push(Mark::from_parts(2, 40, false), 400);
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 0);
+    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 1000);
 
     let events: Vec<_> = thread.events.marks.iter().map(|m| (m.id, m.is_open(), m.ts)).collect();
     assert_eq!(events, [
