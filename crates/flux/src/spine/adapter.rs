@@ -147,8 +147,9 @@ impl<S: FluxSpine> SpineAdapter<S> {
         c.inner.subscribe_broadcast();
     }
 
-    /// Where this tile's first broadcast read of `T` starts, overriding the
-    /// queue's default; call before that read or `subscribe_broadcast`.
+    /// Where this tile's first read of `T` starts, overriding the queue's
+    /// default; call before that read or `subscribe_broadcast`. See
+    /// [`crate::communication::queue::ConsumerBare::set_start`].
     #[inline]
     pub fn set_start<T: 'static + Copy>(&mut self, start: StartPosition)
     where

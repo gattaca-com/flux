@@ -9,7 +9,7 @@ use rand::Rng;
 
 use crate::{
     ReadError,
-    queue::{Consumer, ConsumerBare, InnerQueue, Producer, Queue, QueueType},
+    queue::{Consumer, ConsumerBare, InnerQueue, Producer, Queue, QueueType, StartPosition},
 };
 
 fn get_collaborative_consumer<T: Copy + 'static>(q: &Queue<T>) -> Consumer<T> {
@@ -342,4 +342,38 @@ fn fast_forward_no_gaps_with_multiple_consumers() {
         (100..(100 + POST)).collect::<Vec<_>>(),
         "every post-fast-forward message must be delivered exactly once across the group",
     );
+}
+
+#[test]
+fn collaborative_group_starts_at_session_start_or_live() {
+    let path = std::path::Path::new("/dev/shm/flux_collab_start_test");
+    let _ = std::fs::remove_file(path);
+    let created = Queue::create_or_open_shared(path, 16, QueueType::MPMC);
+    let mut p = Producer::from(created);
+    p.produce(&1u64);
+    let opened = Queue::<u64>::open_shared(path);
+    p.produce(&2);
+    let mut msg = 0;
+
+    let mut first = ConsumerBare::new(opened, "session_group");
+    first.set_start(StartPosition::Session);
+    first.try_init_collaborative();
+    p.produce(&3);
+    // A later member's start does not move a group that is already reading.
+    let mut later = ConsumerBare::new(opened, "session_group");
+    later.set_start(StartPosition::Live);
+    later.try_init_collaborative();
+    first.try_consume(&mut msg).unwrap();
+    assert_eq!(msg, 2);
+    later.try_consume(&mut msg).unwrap();
+    assert_eq!(msg, 3);
+
+    let mut live = ConsumerBare::new(opened, "live_group");
+    live.set_start(StartPosition::Live);
+    live.try_init_collaborative();
+    assert_eq!(live.try_consume(&mut msg), Err(ReadError::Empty));
+    p.produce(&4);
+    live.try_consume(&mut msg).unwrap();
+    assert_eq!(msg, 4);
+    let _ = crate::cleanup::cleanup_flink(path);
 }

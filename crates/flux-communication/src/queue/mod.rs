@@ -42,7 +42,8 @@ fn session_starts() -> &'static Mutex<HashMap<usize, usize>> {
     STARTS.get_or_init(Default::default)
 }
 
-/// Where a broadcast consumer's first read starts.
+/// Where a consumer's first read starts: a broadcast consumer's own read, or
+/// the first read of a collaborative group in this process.
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 pub enum StartPosition {
@@ -293,6 +294,12 @@ impl QueueHeader {
     }
 
     pub fn find_or_insert_group(&mut self, key: &str) -> *const AtomicUsize {
+        self.find_or_insert_group_at(key, 0)
+    }
+
+    /// The cursor for `key`; a slot this call takes starts at `initial`, an
+    /// existing slot keeps its value.
+    fn find_or_insert_group_at(&mut self, key: &str, initial: usize) -> *const AtomicUsize {
         let key = ArrayStr::<GROUP_LABEL_LEN>::from_str_truncate(key);
 
         self.acquire_group_lock();
@@ -308,7 +315,7 @@ impl QueueHeader {
             // 2. Empty slot
             if self.group_labels[i] == ArrayStr::<GROUP_LABEL_LEN>::new() {
                 self.group_labels[i] = key;
-                self.group_cursors[i].cursor.store(0, Ordering::Relaxed);
+                self.group_cursors[i].cursor.store(initial, Ordering::Relaxed);
                 self.release_group_lock();
                 return &raw const self.group_cursors[i].cursor;
             }
@@ -317,7 +324,7 @@ impl QueueHeader {
                 !is_pid_alive(pid)
             {
                 self.group_labels[i] = key;
-                self.group_cursors[i].cursor.store(0, Ordering::Relaxed);
+                self.group_cursors[i].cursor.store(initial, Ordering::Relaxed);
                 self.release_group_lock();
                 return &raw const self.group_cursors[i].cursor;
             }
@@ -631,7 +638,11 @@ impl<T: Copy> Queue<T> {
     }
 
     fn group_cursor(&self, key: &str) -> *const AtomicUsize {
-        unsafe { &mut *self.inner.cast_mut() }.header.find_or_insert_group(key)
+        self.group_cursor_at(key, 0)
+    }
+
+    fn group_cursor_at(&self, key: &str, initial: usize) -> *const AtomicUsize {
+        unsafe { &mut *self.inner.cast_mut() }.header.find_or_insert_group_at(key, initial)
     }
 
     /// Record the current count as this mapping's session start, for
@@ -796,16 +807,16 @@ impl<T> AsMut<Self> for Producer<T> {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ConsumerBare<T> {
-    pos: usize,                 // 8
-    mask: usize,                // 16
-    expected_version: u64,      // 24
-    is_running: u8,             // 25
-    exclusive_cursor: bool,     // 26: cursor written only by this consumer (broadcast)
-    start: StartPosition,       // 27
-    _pad: [u8; 5],              // 32
-    cursor: *const AtomicUsize, // 40
-    label: &'static str,        // 56 (ptr + len)
-    queue: Queue<T>,            // 64 fat ptr: (usize, pointer)
+    pos: usize,                   // 8
+    mask: usize,                  // 16
+    expected_version: u64,        // 24
+    is_running: u8,               // 25
+    exclusive_cursor: bool,       // 26: cursor written only by this consumer (broadcast)
+    start: Option<StartPosition>, // 27: None until set; see `set_start`
+    _pad: [u8; 5],                // 32
+    cursor: *const AtomicUsize,   // 40
+    label: &'static str,          // 56 (ptr + len)
+    queue: Queue<T>,              // 64 fat ptr: (usize, pointer)
 }
 
 unsafe impl<T> Send for ConsumerBare<T> {}
@@ -818,7 +829,7 @@ impl<T: Copy> ConsumerBare<T> {
             expected_version: 0,
             is_running: 1,
             exclusive_cursor: false,
-            start: StartPosition::Live,
+            start: None,
             _pad: [0; 5],
             cursor: std::ptr::null(),
             label,
@@ -944,9 +955,12 @@ impl<T: Copy> ConsumerBare<T> {
         self.try_init_broadcast();
     }
 
-    /// Where the first broadcast read starts. No effect once subscribed.
+    /// Where the first read starts. Unset, a broadcast consumer starts
+    /// [`StartPosition::Live`] and a collaborative group at count 0. A group
+    /// takes the start of the member that reads first. No effect once
+    /// subscribed.
     pub fn set_start(&mut self, start: StartPosition) {
-        self.start = start;
+        self.start = Some(start);
     }
 
     #[inline]
@@ -970,16 +984,22 @@ impl<T: Copy> ConsumerBare<T> {
         ));
         self.exclusive_cursor = true;
 
-        let StartPosition::Session = self.start else {
+        let Some(StartPosition::Session) = self.start else {
             self.set_broadcast_pos(self.queue.count());
             return;
         };
+        let start = self.capped_session_start();
+        self.set_broadcast_pos(start);
+    }
+
+    /// The session start, at most half the ring back from the producer's next
+    /// write.
+    fn capped_session_start(&self) -> usize {
         let start = self.queue.session_start();
         let count = self.queue.count();
         // Half a ring of margin keeps the producer from lapping the first read.
         // Session start is for one-shot start-up messages, not a fast queue's backlog.
         let oldest = count.saturating_sub(self.queue.len() / 2);
-        self.set_broadcast_pos(start.max(oldest));
         if start < oldest {
             tracing::warn!(
                 label = self.label,
@@ -987,7 +1007,9 @@ impl<T: Copy> ConsumerBare<T> {
                 skipped = oldest - start,
                 "session backlog over half the ring"
             );
+            return oldest;
         }
+        start
     }
 
     #[inline]
@@ -999,12 +1021,17 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline(never)]
     fn init_collaborative(&mut self) {
-        self.cursor = self.queue.group_cursor(&format!(
-            "{}[{}].{}.collab",
-            binary_name(),
-            current_pid(),
-            self.label,
-        ));
+        // Only the member that creates the group's cursor sets where it starts,
+        // so a later member cannot move a group that is already reading.
+        let start = match self.start {
+            Some(StartPosition::Live) => self.queue.count(),
+            Some(StartPosition::Session) => self.capped_session_start(),
+            None => 0,
+        };
+        self.cursor = self.queue.group_cursor_at(
+            &format!("{}[{}].{}.collab", binary_name(), current_pid(), self.label),
+            start,
+        );
         self.acquire_next_slot();
     }
 
@@ -1067,7 +1094,7 @@ impl<T: Copy> ConsumerBare<T> {
             (*consumer_ptr).mask = queue.header.mask;
             (*consumer_ptr).cursor = std::ptr::null();
             (*consumer_ptr).exclusive_cursor = false;
-            (*consumer_ptr).start = StartPosition::Live;
+            (*consumer_ptr).start = None;
             (*consumer_ptr).label = label;
             (*consumer_ptr).queue = queue;
         }
