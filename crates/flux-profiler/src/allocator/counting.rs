@@ -28,6 +28,7 @@ fn on_free(bytes: usize) {
 }
 
 #[inline]
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 pub(crate) fn read() -> AllocSample {
     AllocSample { allocated: ALLOCATED.with(Cell::get), freed: FREED.with(Cell::get) }
 }
