@@ -73,3 +73,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-features --locked
+
+      - name: Run flux-profiler tests (profiling enabled)
+        run: cargo test -p flux-profiler --features perf,alloc-profile,unpinned-threads,test-util --locked

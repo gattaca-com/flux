@@ -73,13 +73,15 @@ while let Some(item) = rx.try_recv() {
     handle(item);
 }
 
-// Fast/slow path (emits a span only when `try_fast` returns `None`; skips
-// `try_fast` and calls `slow` directly under `disable-profiling`):
+// Fast/slow path (always runs `try_fast`; opens a span around `slow` only on `None`):
 let locked = try_or_time("cache::read_contended", || lock.try_read(), || lock.read());
 ```
 
 Every span name must be a compile-time string literal (in `.rodata`) so the
-cross-process reader can resolve it from the binary.
+cross-process reader can resolve it from the binary. Guards are `!Send` and
+must close in LIFO order of opening on the same thread — note that `LazyGuard`
+opens at its first `enter`, not at declaration, so declare it after any outer
+guard that outlives it.
 
 ### 2. Run your app, then attach the profiler
 
