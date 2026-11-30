@@ -2,6 +2,7 @@
 /// every mark carries its own socket: one rdtscp reads the counter and NUMA
 /// node together, and the reader resolves each mark with that node's clock.
 #[cfg(feature = "unpinned-threads")]
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 #[inline]
 fn stamped_now() -> u64 {
     use flux_timing::{SOCKET_SHIFT, TSC_MASK, read_tsc_and_node};
@@ -16,6 +17,7 @@ fn stamped_now() -> u64 {
 /// across sockets (single socket, or synchronized TSCs — the common case);
 /// per-thread durations are exact regardless.
 #[cfg(not(feature = "unpinned-threads"))]
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 #[inline]
 fn stamped_now() -> u64 {
     flux_timing::Instant::now().0
@@ -39,6 +41,7 @@ const OPEN_BIT: u16 = 1 << 15;
 pub(crate) const MISSED_ID: u64 = 0;
 
 impl Mark {
+    #[cfg_attr(feature = "disable-profiling", allow(dead_code))]
     #[inline]
     pub(crate) fn open(name: &'static str) -> Self {
         debug_assert!(name.len() < OPEN_BIT as usize, "timed name exceeds 15-bit length");
@@ -49,6 +52,7 @@ impl Mark {
         }
     }
 
+    #[cfg_attr(feature = "disable-profiling", allow(dead_code))]
     #[inline]
     pub(crate) fn close(name: &'static str) -> Self {
         Self { id: name.as_ptr() as u64, ts: stamped_now(), len_and_open: 0 }

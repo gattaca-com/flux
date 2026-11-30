@@ -18,9 +18,11 @@
 
 mod events;
 #[cfg(feature = "perf")]
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 mod raw;
 mod sample;
 #[cfg(feature = "perf")]
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 mod source;
 
 pub use events::Schema;

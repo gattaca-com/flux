@@ -49,6 +49,38 @@ fn main() {
 - `enable_profiler(app)` must be called once at startup before any `#[timed]`
   function runs.
 
+#### Manual scoped guards
+
+When you need to instrument a sub-scope, a conditional branch, a poll loop, or a
+contended slow path without extracting a function, use the scoped helpers — all
+of them compile down to zero-cost no-ops under `disable-profiling`:
+
+```rust
+use flux_profiler::{LazyGuard, guard, guard_if, try_or_time};
+
+// Sub-phase span closed early without a nested block:
+let phase = guard("phase_one");
+do_phase_one();
+phase.finish();
+
+// Conditional span (`cond` is typechecked, not evaluated under `disable-profiling`):
+let _cow = guard_if!(!buf.is_unique(), "cow_clone");
+
+// Poll/drain loop (emits nothing when idle, one frame covering the whole batch):
+let mut batch = LazyGuard::new();
+while let Some(item) = rx.try_recv() {
+    batch.enter("drain_batch");
+    handle(item);
+}
+
+// Fast/slow path (emits a span only when `try_fast` returns `None`; skips
+// `try_fast` and calls `slow` directly under `disable-profiling`):
+let locked = try_or_time("cache::read_contended", || lock.try_read(), || lock.read());
+```
+
+Every span name must be a compile-time string literal (in `.rodata`) so the
+cross-process reader can resolve it from the binary.
+
 ### 2. Run your app, then attach the profiler
 
 ```bash
@@ -178,7 +210,7 @@ taskset -c 2,3 cargo run -p flux-profiler --example timed_overhead --release --f
 
 | Feature | What it adds |
 |---|---|
-| `disable-profiling` | Compiles every `#[timed]` out to a plain function call — zero overhead, no guard, no atomic load. |
+| `disable-profiling` | Compiles `#[timed]` and manual guards (`TimerGuard`, `LazyGuard`, `guard`, `guard_if!`, `try_or_time`) out to zero-cost no-ops — no `Drop`, no atomic load. |
 | `perf` | Per-call hardware counters (instructions, cycles, branch/cache misses) via rdpmc. Requires `kernel.perf_event_paranoid <= 2` at runtime (`<= 1` to include kernel-mode work). |
 | `alloc-profile` | Per-thread allocated/freed byte counts recorded alongside each `#[timed]` mark. Wraps the global allocator. |
 | `unpinned-threads` | Tags every mark with its socket (rdtscp) so timestamps stay aligned on machines with drifted per-socket TSCs (Linux only). See [Multi-socket machines](#multi-socket-machines). |

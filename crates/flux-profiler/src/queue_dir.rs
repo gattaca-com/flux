@@ -29,6 +29,7 @@ impl RingEntry for AllocSample {
 }
 
 /// 256k entries ≈ 6 MiB of marks per thread.
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 pub(super) const RING_CAPACITY: usize = 1 << 18;
 
 #[derive(Clone)]
@@ -90,6 +91,7 @@ impl QueueDir {
         }
     }
 
+    #[cfg_attr(feature = "disable-profiling", allow(dead_code))]
     pub(super) fn ring<T: RingEntry>(&self, token: &str) -> Queue<T> {
         let path = self.path::<T>(token);
         // Discard any leftover backing under this stable name first: a crashed
