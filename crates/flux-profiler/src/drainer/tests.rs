@@ -352,3 +352,51 @@ fn short_top_level_frames_are_discarded() {
     assert_eq!(allocated, [500, 600, 700, 800, 900], "samples truncate with their marks");
     assert!(!thread.loss().is_lossy(), "filtering is not loss");
 }
+
+/// Overlapping manual guards (`[1_open, 2_open, 1_close, 2_close]`) split and
+/// reopen the still-open span at the closing timestamp so the retained FXT
+/// stream stays strictly LIFO, preserves counter deltas, and partitions cleanly
+/// across dumps; an unmatched close while another span is open is discarded
+/// without disturbing the open stack.
+#[test]
+fn overlapping_closes_split_and_reopen_to_stay_lifo() {
+    let guard = ShmemGuard::new();
+    let dir = QueueDir::new(guard.app());
+    let mut mark_producer = Producer::from(dir.ring::<Mark>("overlap-test"));
+    let mut alloc_producer = Producer::from(dir.ring::<AllocSample>("overlap-test"));
+    let mut thread = ThreadDrainer::open(&dir, "overlap-test", 1).unwrap();
+    let mut names = FxHashMap::default();
+
+    let mut push = |mark: Mark, allocated: u64| {
+        mark_producer.produce(&mark);
+        alloc_producer.produce(&AllocSample { allocated, freed: 0 });
+    };
+
+    push(Mark::from_parts(1, 10, true), 100);
+    push(Mark::from_parts(2, 20, true), 200);
+    push(Mark::from_parts(99, 25, false), 250); // unmatched close while [1, 2] are open
+    push(Mark::from_parts(1, 30, false), 300);
+    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 0);
+
+    // Frame 1 completed (with frame 2 split across it); frame 2 stays in-flight
+    // starting at its synthetic reopen so a dump can release frame 1 alone.
+    assert_eq!(thread.completed_len(), 4);
+    assert_eq!(thread.open_ids, [2]);
+    assert_eq!(thread.unmatched_closes, 1);
+
+    push(Mark::from_parts(2, 40, false), 400);
+    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 0);
+
+    let events: Vec<_> = thread.events.marks.iter().map(|m| (m.id, m.is_open(), m.ts)).collect();
+    assert_eq!(events, [
+        (1, true, 10),
+        (2, true, 20),
+        (2, false, 30),
+        (1, false, 30),
+        (2, true, 30),
+        (2, false, 40),
+    ]);
+    let allocated: Vec<_> = thread.events.alloc.iter().map(|a| a.allocated).collect();
+    assert_eq!(allocated, [100, 200, 300, 300, 300, 400]);
+    assert!(thread.open_ids.is_empty());
+}

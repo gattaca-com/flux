@@ -78,10 +78,10 @@ let locked = try_or_time("cache::read_contended", || lock.try_read(), || lock.re
 ```
 
 Every span name must be a compile-time string literal (in `.rodata`) so the
-cross-process reader can resolve it from the binary. Guards are `!Send` and
-must close in LIFO order of opening on the same thread — note that `LazyGuard`
-opens at its first `enter`, not at declaration, so declare it after any outer
-guard that outlives it.
+cross-process reader can resolve it from the binary. Guards are `!Send` so each
+span closes on its opening thread; overlapping closes (e.g. a `LazyGuard`
+entered after an inner guard) are automatically split and reopened by the
+drainer to keep the FXT track well-nested.
 
 ### 2. Run your app, then attach the profiler
 

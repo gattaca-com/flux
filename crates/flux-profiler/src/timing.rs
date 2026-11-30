@@ -11,11 +11,13 @@
 //! zero-sized types with no `Drop`, and [`guard_if!`](crate::guard_if) skips
 //! evaluating its condition.
 //!
-//! Guards are `!Send` and `!Sync`: each open/close pair must stay on the
-//! thread that opened it, and guards on the same thread must close in LIFO
-//! (reverse) order of opening so the drainer pairs closes with their opens.
-//! Every span name must be a compile-time string literal (in `.rodata`) so the
-//! cross-process reader can resolve it from the binary.
+//! Guards are `!Send` and `!Sync` so each open/close pair stays on the thread
+//! that opened it. Prefer closing guards in LIFO order of opening; if guards
+//! overlap (for example via [`TimerGuard::finish`] or a [`LazyGuard`] entered
+//! after an inner guard), the drainer splits and reopens the still-open spans
+//! to keep the FXT track well-nested. Every span name must be a compile-time
+//! string literal (in `.rodata`) so the cross-process reader can resolve it
+//! from the binary.
 
 use std::marker::PhantomData;
 
@@ -29,8 +31,8 @@ use super::{
 /// open on construction and a close on every exit path — normal return, `?`,
 /// early `return`, or panic unwind.
 ///
-/// Guards on a thread must close in reverse order of opening. Zero-sized with
-/// no `Drop` under `disable-profiling`; `!Send` and `!Sync` in all builds.
+/// Zero-sized with no `Drop` under `disable-profiling`; `!Send` and `!Sync` in
+/// all builds.
 #[must_use = "guard closes the span when dropped; bind it to a variable"]
 #[cfg(not(feature = "disable-profiling"))]
 pub struct TimerGuard {
@@ -87,9 +89,6 @@ impl TimerGuard {
 
     /// Ends the span early without introducing a nested block or triggering
     /// `clippy::drop_non_drop` under `disable-profiling`.
-    ///
-    /// Must only be called when this guard is the innermost open span on the
-    /// current thread.
     #[allow(clippy::unused_self)]
     #[inline]
     pub fn finish(self) {}
@@ -117,12 +116,8 @@ pub fn guard(name: &'static str) -> TimerGuard {
 /// Drop guard that opens a profiler span on the first [`enter`](Self::enter)
 /// call and closes it on drop, so poll or drain loops emit nothing when idle.
 ///
-/// Subsequent `enter` calls are no-ops. Because the span opens at `enter`
-/// rather than declaration, declare `LazyGuard` after any outer guard that
-/// outlives it so frames still close in LIFO order.
-///
-/// Zero-sized with no `Drop` under `disable-profiling`; `!Send` and `!Sync` in
-/// all builds.
+/// Subsequent `enter` calls are no-ops. Zero-sized with no `Drop` under
+/// `disable-profiling`; `!Send` and `!Sync` in all builds.
 #[must_use = "guard closes the span when dropped; bind it to a variable"]
 #[cfg(not(feature = "disable-profiling"))]
 pub struct LazyGuard(Option<TimerGuard>);
@@ -168,9 +163,6 @@ impl LazyGuard {
 
     /// Ends the span early (if entered) without introducing a nested block or
     /// triggering `clippy::drop_non_drop` under `disable-profiling`.
-    ///
-    /// Must only be called when this guard is the innermost open span on the
-    /// current thread.
     #[allow(clippy::unused_self)]
     #[inline]
     pub fn finish(self) {}

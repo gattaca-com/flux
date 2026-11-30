@@ -312,22 +312,54 @@ impl ThreadDrainer {
                 }
                 self.open_ids.push(id);
                 self.events.push(mark, perf, alloc);
-            } else if let Some(open_id) = self.open_ids.pop() {
-                debug_assert_eq!(open_id, mark.id, "timed close under a non-matching open");
-                self.events.push(mark, perf, alloc);
-                self.filter_short_frame(mark.ts, clocks, min_frame_ns);
             } else {
-                self.unmatched_closes += 1;
+                self.close_frame(mark, perf, alloc, clocks, min_frame_ns);
             }
         }
         more
     }
 
-    /// Discard the just-closed frame if it completed the top-level span (the
-    /// stack is empty again) in less than `min_frame_ns`: truncate the
-    /// retained events back to its open.
-    fn filter_short_frame(&mut self, close_ts: u64, clocks: &SocketClocks, min_frame_ns: u64) {
-        if min_frame_ns == 0 || !self.open_ids.is_empty() {
+    fn close_frame(
+        &mut self,
+        mark: Mark,
+        perf: Option<PerfSample>,
+        alloc: Option<AllocSample>,
+        clocks: &SocketClocks,
+        min_frame_ns: u64,
+    ) {
+        if self.open_ids.last() == Some(&mark.id) {
+            self.open_ids.pop();
+            self.events.push(mark, perf, alloc);
+            if self.open_ids.is_empty() {
+                self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+            }
+            return;
+        }
+        let Some(pos) = self.open_ids.iter().rposition(|&id| id == mark.id) else {
+            self.unmatched_closes += 1;
+            return;
+        };
+        // FXT duration tracks are strictly LIFO, so an overlapping close
+        // unwinds the spans opened above it, closes the target, and reopens
+        // them at the same timestamp and counter sample.
+        for &id in self.open_ids[pos + 1..].iter().rev() {
+            self.events.push(Mark::from_parts(id, mark.ts, false), perf, alloc);
+        }
+        self.events.push(mark, perf, alloc);
+        self.open_ids.remove(pos);
+        if pos == 0 {
+            self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+            self.frame_start = self.events.marks.len();
+        }
+        for &id in &self.open_ids[pos..] {
+            self.events.push(Mark::from_parts(id, mark.ts, true), perf, alloc);
+        }
+    }
+
+    /// Discard the just-closed top-level frame if it completed in less than
+    /// `min_frame_ns`: truncate the retained events back to its open.
+    fn drop_short_top_frame(&mut self, close_ts: u64, clocks: &SocketClocks, min_frame_ns: u64) {
+        if min_frame_ns == 0 {
             return;
         }
         let open_ts = self.events.marks[self.frame_start].ts;
