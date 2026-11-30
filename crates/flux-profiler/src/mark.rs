@@ -52,10 +52,16 @@ impl Mark {
         }
     }
 
-    #[cfg_attr(feature = "disable-profiling", allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub(crate) fn close(name: &'static str) -> Self {
-        Self { id: name.as_ptr() as u64, ts: stamped_now(), len_and_open: 0 }
+        Self::close_id(name.as_ptr() as u64)
+    }
+
+    #[cfg_attr(feature = "disable-profiling", allow(dead_code))]
+    #[inline]
+    pub(crate) fn close_id(id: u64) -> Self {
+        Self { id, ts: stamped_now(), len_and_open: 0 }
     }
 
     #[inline]

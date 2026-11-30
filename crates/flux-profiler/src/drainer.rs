@@ -212,6 +212,16 @@ impl EventsData {
         self.alloc.extend(alloc);
     }
 
+    fn reserve(&mut self, additional: usize, has_perf: bool, has_alloc: bool) {
+        self.marks.reserve(additional);
+        if has_perf {
+            self.perf.reserve(additional);
+        }
+        if has_alloc {
+            self.alloc.reserve(additional);
+        }
+    }
+
     fn last_samples(&self) -> (Option<PerfSample>, Option<AllocSample>) {
         (self.perf.last().copied(), self.alloc.last().copied())
     }
@@ -312,43 +322,53 @@ impl ThreadDrainer {
                 }
                 self.open_ids.push(id);
                 self.events.push(mark, perf, alloc);
+            } else if self.open_ids.last() == Some(&mark.id) {
+                self.open_ids.pop();
+                self.events.push(mark, perf, alloc);
+                if min_frame_ns != 0 && self.open_ids.is_empty() {
+                    self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+                }
             } else {
-                self.close_frame(mark, perf, alloc, clocks, min_frame_ns);
+                self.close_overlapping(mark, perf.as_ref(), alloc.as_ref(), clocks, min_frame_ns);
             }
         }
         more
     }
 
-    fn close_frame(
+    /// Out-of-order or unmatched close (the LIFO fast path is handled inline
+    /// in [`poll`](Self::poll)).
+    ///
+    /// FXT duration tracks are strictly LIFO, so an overlapping close unwinds
+    /// the spans opened above it, closes the target, and reopens them at the
+    /// same timestamp and counter sample.
+    #[cold]
+    #[inline(never)]
+    fn close_overlapping(
         &mut self,
         mark: Mark,
-        perf: Option<PerfSample>,
-        alloc: Option<AllocSample>,
+        perf: Option<&PerfSample>,
+        alloc: Option<&AllocSample>,
         clocks: &SocketClocks,
         min_frame_ns: u64,
     ) {
-        if self.open_ids.last() == Some(&mark.id) {
-            self.open_ids.pop();
-            self.events.push(mark, perf, alloc);
-            if self.open_ids.is_empty() {
-                self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
-            }
-            return;
-        }
-        let Some(pos) = self.open_ids.iter().rposition(|&id| id == mark.id) else {
+        let search_len = self.open_ids.len().saturating_sub(1);
+        let Some(pos) = self.open_ids[..search_len].iter().rposition(|&id| id == mark.id) else {
             self.unmatched_closes += 1;
             return;
         };
-        // FXT duration tracks are strictly LIFO, so an overlapping close
-        // unwinds the spans opened above it, closes the target, and reopens
-        // them at the same timestamp and counter sample.
+        let perf = perf.copied();
+        let alloc = alloc.copied();
+        let unwind_count = self.open_ids.len() - pos - 1;
+        self.events.reserve(2 * unwind_count + 1, perf.is_some(), alloc.is_some());
         for &id in self.open_ids[pos + 1..].iter().rev() {
             self.events.push(Mark::from_parts(id, mark.ts, false), perf, alloc);
         }
         self.events.push(mark, perf, alloc);
         self.open_ids.remove(pos);
         if pos == 0 {
-            self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+            if min_frame_ns != 0 {
+                self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+            }
             self.frame_start = self.events.marks.len();
         }
         for &id in &self.open_ids[pos..] {
@@ -358,10 +378,8 @@ impl ThreadDrainer {
 
     /// Discard the just-closed top-level frame if it completed in less than
     /// `min_frame_ns`: truncate the retained events back to its open.
+    #[cold]
     fn drop_short_top_frame(&mut self, close_ts: u64, clocks: &SocketClocks, min_frame_ns: u64) {
-        if min_frame_ns == 0 {
-            return;
-        }
         let open_ts = self.events.marks[self.frame_start].ts;
         if clocks.resolve_ns(close_ts).saturating_sub(clocks.resolve_ns(open_ts)) < min_frame_ns {
             self.events.truncate(self.frame_start);

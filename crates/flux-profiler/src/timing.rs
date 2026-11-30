@@ -34,21 +34,11 @@ use super::{
 /// Zero-sized with no `Drop` under `disable-profiling`; `!Send` and `!Sync` in
 /// all builds.
 #[must_use = "guard closes the span when dropped; bind it to a variable"]
-#[cfg(not(feature = "disable-profiling"))]
 pub struct TimerGuard {
-    open: Option<(&'static Producers, &'static str)>,
+    #[cfg(not(feature = "disable-profiling"))]
+    open: Option<(&'static Producers, u64)>,
     // Producers come from thread-local storage backed by an SPMC ring, so
     // dropping a guard on another thread would race or UAF after thread exit.
-    _not_send: PhantomData<*const ()>,
-}
-
-/// Drop-based timer scope used by `#[timed]` and [`guard`].
-///
-/// Zero-sized with no `Drop` under `disable-profiling`; `!Send` and `!Sync` in
-/// all builds.
-#[must_use = "guard closes the span when dropped; bind it to a variable"]
-#[cfg(feature = "disable-profiling")]
-pub struct TimerGuard {
     _not_send: PhantomData<*const ()>,
 }
 
@@ -58,18 +48,16 @@ impl TimerGuard {
     /// `name` must be a compile-time string literal (in `.rodata`).
     #[inline]
     pub fn new(name: &'static str) -> Self {
-        #[cfg(not(feature = "disable-profiling"))]
-        {
-            let open = producer::thread_producers().map(|producers| {
-                producers.push(Mark::open(name));
-                (producers, name)
-            });
-            Self { open, _not_send: PhantomData }
-        }
         #[cfg(feature = "disable-profiling")]
-        {
-            let _ = name;
-            Self { _not_send: PhantomData }
+        let _ = name;
+        Self {
+            #[cfg(not(feature = "disable-profiling"))]
+            open: producer::thread_producers().map(|producers| {
+                let mark = Mark::open(name);
+                producers.push(mark);
+                (producers, mark.id)
+            }),
+            _not_send: PhantomData,
         }
     }
 
@@ -78,13 +66,6 @@ impl TimerGuard {
     #[inline]
     pub fn __new_if(cond: bool, name: &'static str) -> Self {
         if cond { Self::new(name) } else { Self { open: None, _not_send: PhantomData } }
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "disable-profiling")]
-    #[inline]
-    pub const fn __noop() -> Self {
-        Self { _not_send: PhantomData }
     }
 
     /// Ends the span early without introducing a nested block or triggering
@@ -98,8 +79,8 @@ impl TimerGuard {
 impl Drop for TimerGuard {
     #[inline]
     fn drop(&mut self) {
-        if let Some((producers, name)) = self.open {
-            producers.push(Mark::close(name));
+        if let Some((producers, id)) = self.open {
+            producers.push(Mark::close_id(id));
         }
     }
 }
@@ -119,30 +100,22 @@ pub fn guard(name: &'static str) -> TimerGuard {
 /// Subsequent `enter` calls are no-ops. Zero-sized with no `Drop` under
 /// `disable-profiling`; `!Send` and `!Sync` in all builds.
 #[must_use = "guard closes the span when dropped; bind it to a variable"]
-#[cfg(not(feature = "disable-profiling"))]
-pub struct LazyGuard(Option<TimerGuard>);
-
-/// Drop guard that opens a profiler span on the first [`enter`](Self::enter)
-/// call and closes it on drop, so poll or drain loops emit nothing when idle.
-///
-/// Zero-sized with no `Drop` under `disable-profiling`; `!Send` and `!Sync` in
-/// all builds.
-#[must_use = "guard closes the span when dropped; bind it to a variable"]
-#[cfg(feature = "disable-profiling")]
-pub struct LazyGuard(PhantomData<*const ()>);
+#[derive(Default)]
+pub struct LazyGuard {
+    #[cfg(not(feature = "disable-profiling"))]
+    guard: Option<TimerGuard>,
+    _not_send: PhantomData<*const ()>,
+}
 
 impl LazyGuard {
     /// Creates an idle guard that emits no marks until [`enter`](Self::enter)
     /// is called.
     #[inline]
     pub const fn new() -> Self {
-        #[cfg(not(feature = "disable-profiling"))]
-        {
-            Self(None)
-        }
-        #[cfg(feature = "disable-profiling")]
-        {
-            Self(PhantomData)
+        Self {
+            #[cfg(not(feature = "disable-profiling"))]
+            guard: None,
+            _not_send: PhantomData,
         }
     }
 
@@ -154,11 +127,18 @@ impl LazyGuard {
     #[inline]
     pub fn enter(&mut self, name: &'static str) {
         #[cfg(not(feature = "disable-profiling"))]
-        {
-            self.0.get_or_insert_with(|| TimerGuard::new(name));
+        if self.guard.is_none() {
+            self.enter_cold(name);
         }
         #[cfg(feature = "disable-profiling")]
         let _ = name;
+    }
+
+    #[cfg(not(feature = "disable-profiling"))]
+    #[cold]
+    #[inline(never)]
+    fn enter_cold(&mut self, name: &'static str) {
+        self.guard = Some(TimerGuard::new(name));
     }
 
     /// Ends the span early (if entered) without introducing a nested block or
@@ -166,13 +146,6 @@ impl LazyGuard {
     #[allow(clippy::unused_self)]
     #[inline]
     pub fn finish(self) {}
-}
-
-impl Default for LazyGuard {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Attempts `try_fast`; if it returns `Some(val)`, returns `val` without
@@ -199,10 +172,13 @@ pub fn try_or_time<T>(
     try_fast: impl FnOnce() -> Option<T>,
     slow: impl FnOnce() -> T,
 ) -> T {
-    try_fast().unwrap_or_else(|| {
-        let _guard = TimerGuard::new(name);
-        slow()
-    })
+    try_fast().unwrap_or_else(|| run_slow(name, slow))
+}
+
+#[cold]
+fn run_slow<T>(name: &'static str, slow: impl FnOnce() -> T) -> T {
+    let _guard = TimerGuard::new(name);
+    slow()
 }
 
 /// Opens a [`TimerGuard`] only when `cond` holds.
@@ -235,7 +211,7 @@ macro_rules! guard_if {
             let _: bool = $cond;
             let _: &'static str = $name;
         }
-        $crate::TimerGuard::__noop()
+        $crate::TimerGuard::new("")
     }};
 }
 
