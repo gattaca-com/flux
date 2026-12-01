@@ -695,7 +695,9 @@ impl GrpcServer {
 
     /// Caps concurrent connections, TLS handshakes included, in each of the
     /// server's plain and TLS groups; see [`NetworkCore::set_max_connections`].
-    /// Unset, connections are unlimited.
+    /// Unset, connections are unlimited. The cap bounds resources: it does not
+    /// stop idle connections, or streams that never send a message, from
+    /// holding slots.
     pub fn set_max_connections(&mut self, net: &mut NetworkCore, max: usize) {
         self.max_connections = max;
         for group in std::iter::once(self.plain).chain(self.tls) {

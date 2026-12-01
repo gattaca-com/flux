@@ -860,7 +860,8 @@ impl NetworkCore {
     /// Caps concurrent accepted connections across a TCP group's listeners,
     /// TLS handshakes included; connections accepted past it are closed and
     /// counted in a warning at most every 10 seconds. Unset, a group accepts
-    /// without limit. Panics for a UDP group.
+    /// without limit. The cap bounds resources: it does not stop idle
+    /// connections from holding slots. Panics for a UDP group.
     pub fn set_max_connections(&mut self, group: Group, max: usize) {
         let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
         tcp.set_max_connections(max);
