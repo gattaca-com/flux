@@ -349,11 +349,22 @@ fn received_at_is_when_the_headers_frame_started_arriving() {
     client.run(&mut harness, echo, ended(1));
     let wire = request(3, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
     let start = Nanos::now();
-    // The HEADERS frame's first bytes, read on their own.
+    // The HEADERS frame's first bytes, read on their own, then a gap.
     client.transport.send(&wire[..4]);
-    let gap = Duration::from_millis(20);
-    let end = Instant::now() + gap;
-    while Instant::now() < end {
+    let (mut read, end) = (0, Instant::now() + TIMEOUT);
+    while read < 4 {
+        assert!(Instant::now() < end, "first bytes never read");
+        harness.net.poll_with(|event| {
+            if let crate::NetworkEvent::Message { payload, .. } = &event {
+                read += payload.len();
+            }
+            harness.server.on_event(&event, echo);
+        });
+        harness.server.drive(&mut harness.net);
+    }
+    let gap = flux_timing::Duration::from_millis(20);
+    let end = flux_timing::Instant::now() + gap;
+    while flux_timing::Instant::now() < end {
         harness.server.poll(&mut harness.net, echo);
     }
     let rest_sent = Nanos::now();
@@ -373,7 +384,7 @@ fn received_at_is_when_the_headers_frame_started_arriving() {
         start <= received_at && received_at < rest_sent,
         "{start:?} {received_at:?} {rest_sent:?}"
     );
-    assert!(receive_duration.0 >= gap.as_nanos() as u64, "{receive_duration:?}");
+    assert!(gap <= receive_duration, "{receive_duration:?}");
 }
 
 #[test]
@@ -614,21 +625,9 @@ fn listeners_share_the_connection_cap_until_a_slot_frees() {
 
     drop(first);
     let end = Instant::now() + TIMEOUT;
-    loop {
+    while !harness.server.is_idle() {
         assert!(Instant::now() < end, "connection never disconnected");
-        let mut disconnected = false;
-        harness.net.poll_with(|event| {
-            disconnected |= matches!(event, crate::NetworkEvent::Disconnected {
-                group: _,
-                token: _,
-                peer_addr: _,
-            });
-            harness.server.on_event(&event, echo);
-        });
-        harness.server.drive(&mut harness.net);
-        if disconnected {
-            break;
-        }
+        harness.server.poll(&mut harness.net, echo);
     }
     let mut next = harness.connect(65535);
     next.transport.send(&complete);
