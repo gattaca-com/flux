@@ -261,6 +261,11 @@ impl ServerConnection {
         self.goaway_last.is_some() || self.failed
     }
 
+    /// The client preface and its first SETTINGS frame have arrived.
+    pub(crate) fn peer_settings_received(&self) -> bool {
+        self.peer_settings
+    }
+
     /// When a header block left incomplete by its CONTINUATION frames began
     /// arriving.
     pub(crate) fn incomplete_headers_at(&self) -> Option<IngestionTime> {

@@ -405,6 +405,9 @@ struct Connection {
     input: Vec<u8>,
     /// When the read holding the first byte of `input` was received.
     input_received_at: IngestionTime,
+    /// When the client preface and SETTINGS start counting against the
+    /// timeout: on accept, or once the TLS handshake deadline has passed.
+    setup_from: Instant,
     peer: SocketAddr,
     tls: bool,
     calls: FxHashMap<u32, Call>,
@@ -456,11 +459,13 @@ fn mark(id: u32, call: &mut Call, pending: &mut Vec<u32>) {
 }
 
 impl Connection {
-    /// A partly received frame, header block or request message has waited
-    /// `timeout`. Open streams between messages do not count.
+    /// The client preface and SETTINGS, a partly received frame, header block
+    /// or request message has waited `timeout`. Open streams between messages
+    /// do not count.
     fn stalled(&self, now: Instant, timeout: Duration) -> bool {
         let expired = |since: Instant| timeout <= now.saturating_sub(since);
-        self.h2.incomplete_headers_at().is_some_and(|at| expired(at.internal())) ||
+        (!self.h2.peer_settings_received() && expired(self.setup_from)) ||
+            self.h2.incomplete_headers_at().is_some_and(|at| expired(at.internal())) ||
             (!self.input.is_empty() && expired(self.input_received_at.internal())) ||
             self.calls.values().any(|call| {
                 call.trailers.is_none() && call.decoder.partial() && expired(call.partial_since)
@@ -702,13 +707,16 @@ impl GrpcServer {
         }
     }
 
-    /// How long a partly received frame, header block or request message may
-    /// stay incomplete before its connection is closed; 10 seconds unless set.
+    /// How long the client preface and SETTINGS, or a partly received frame,
+    /// header block or request message, may stay incomplete before the
+    /// connection is closed; 10 seconds unless set. The preface time starts on
+    /// accept, or for TLS once the handshake deadline has passed.
     /// Streams idle between complete messages do not count. The time runs from
     /// the first byte and progress does not extend it, so it bounds a whole
-    /// message's transfer: raise it for large requests over slow links. Zero
-    /// closes any connection with partly received input at the next sweep.
+    /// message's transfer: raise it for large requests over slow links. Panics
+    /// if `timeout` is zero.
     pub fn set_partial_input_timeout(&mut self, timeout: Duration) {
+        assert!(Duration::ZERO < timeout, "partial_input_timeout must be positive");
         self.partial_input_timeout = timeout;
         self.partial_input_sweep = sweep_for(timeout);
     }
@@ -778,10 +786,16 @@ impl GrpcServer {
                 let h2 = http2::ServerConnection::new(self.config.http2)
                     .expect("validated HTTP/2 configuration");
                 let tls = Some(group) == self.tls;
+                let mut setup_from = Instant::now();
+                if tls {
+                    // `Accepted` precedes the handshake, which has its own deadline.
+                    setup_from += Self::group_config(self.config).handshake_timeout;
+                }
                 let connection = self.connections.entry(token).insert_entry(Connection {
                     h2,
                     input: Vec::new(),
                     input_received_at: IngestionTime::default(),
+                    setup_from,
                     peer: peer_addr,
                     tls,
                     calls: FxHashMap::default(),

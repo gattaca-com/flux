@@ -641,6 +641,9 @@ fn incomplete_requests_close_the_connection_at_the_deadline() {
     let mut partial_message = harness.connect(65535);
     let mut partial_prefix = harness.connect(65535);
     let mut open_request = harness.connect(65535);
+    let silent = TcpStream::connect(harness.addr).unwrap();
+    let mut partial_preface = TcpStream::connect(harness.addr).unwrap();
+    partial_preface.write_all(&http2::CLIENT_PREFACE[..10]).unwrap();
     let path = "/test.Echo/Unary";
     let mut head = headers(1, path, "application/grpc", false);
     partial_frame.transport.send(&head[..8]);
@@ -661,6 +664,20 @@ fn incomplete_requests_close_the_connection_at_the_deadline() {
         [&mut partial_frame, &mut partial_headers, &mut partial_message, &mut partial_prefix]
     {
         client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
+    }
+    for mut socket in [silent, partial_preface] {
+        socket.set_nonblocking(true).unwrap();
+        let end = Instant::now() + TIMEOUT;
+        let mut buf = [0; 256];
+        loop {
+            assert!(Instant::now() < end, "connection in setup never closed");
+            harness.server.poll(&mut harness.net, |_, _| unreachable!());
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Err(e) if e.kind() != ErrorKind::WouldBlock => break,
+                Ok(_) | Err(_) => {}
+            }
+        }
     }
     open_request.transport.send(&request(3, path, "application/grpc", Some(b"hi")));
     open_request.run(&mut harness, echo, ended(3));
