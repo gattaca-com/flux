@@ -344,7 +344,10 @@ fn client_calls_reply_and_finish_with_their_status() {
 fn received_at_is_when_the_headers_frame_started_arriving() {
     let mut harness = Harness::new(GrpcConfig::default());
     let mut client = harness.connect(65535);
-    let wire = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    // Accept and the preface are done before the timed request.
+    client.transport.send(&request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi")));
+    client.run(&mut harness, echo, ended(1));
+    let wire = request(3, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
     let start = Nanos::now();
     // The HEADERS frame's first bytes, read on their own.
     client.transport.send(&wire[..4]);
@@ -362,7 +365,7 @@ fn received_at_is_when_the_headers_frame_started_arriving() {
             timing = Some((request.received_at(), request.receive_duration()));
             echo(request, reply)
         },
-        ended(1),
+        ended(3),
     );
     let (received_at, receive_duration) = timing.unwrap();
     let received_at = received_at.real();
