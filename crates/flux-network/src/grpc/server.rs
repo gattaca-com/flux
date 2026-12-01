@@ -665,10 +665,8 @@ pub struct GrpcServer {
     fields: ResponseFields,
     /// See [`Self::set_max_connections`].
     max_connections: usize,
-    /// See [`Self::set_partial_input_timeout`].
-    partial_input_timeout: Duration,
-    /// Paces the `partial_input_timeout` sweep.
-    partial_input_sweep: Repeater,
+    /// [`Self::set_partial_input_timeout`] and the repeater pacing its sweep.
+    partial_input: Option<(Duration, Repeater)>,
 }
 
 impl GrpcServer {
@@ -682,7 +680,6 @@ impl GrpcServer {
                 Call::new(config.max_message_size, metadata, config.pooled_buffer)
             })
             .collect();
-        let partial_input_timeout = Duration::from_secs(10);
         Ok(Self {
             config,
             plain,
@@ -692,8 +689,7 @@ impl GrpcServer {
             free,
             fields: ResponseFields::new(),
             max_connections: usize::MAX,
-            partial_input_timeout,
-            partial_input_sweep: sweep_for(partial_input_timeout),
+            partial_input: None,
         })
     }
 
@@ -707,18 +703,18 @@ impl GrpcServer {
         }
     }
 
-    /// How long the client preface and SETTINGS, or a partly received frame,
-    /// header block or request message, may stay incomplete before the
-    /// connection is closed; 10 seconds unless set. The preface time starts on
-    /// accept, or for TLS once the handshake deadline has passed.
-    /// Streams idle between complete messages do not count. The time runs from
-    /// the first byte and progress does not extend it, so it bounds a whole
-    /// message's transfer: raise it for large requests over slow links. Panics
-    /// if `timeout` is zero.
+    /// Closes a connection whose client preface and SETTINGS, or a partly
+    /// received frame, header block or request message, stay incomplete for
+    /// `timeout`. Unset, no connection is closed for this. The preface time
+    /// starts on accept, or for TLS once the handshake deadline has passed.
+    /// Streams idle between complete messages do not count. A message's time
+    /// starts with the first read that leaves it incomplete and progress does
+    /// not extend it, so it bounds a whole message's transfer: allow for large
+    /// requests over slow links. Expiry is checked at most once a second, or
+    /// once per timeout if shorter. Panics if `timeout` is zero.
     pub fn set_partial_input_timeout(&mut self, timeout: Duration) {
         assert!(Duration::ZERO < timeout, "partial_input_timeout must be positive");
-        self.partial_input_timeout = timeout;
-        self.partial_input_sweep = sweep_for(timeout);
+        self.partial_input = Some((timeout, sweep_for(timeout)));
     }
 
     fn group_config(config: GrpcConfig) -> TcpGroupConfig {
@@ -935,19 +931,20 @@ impl GrpcServer {
         self.connections.is_empty()
     }
 
-    /// Closes connections whose input stayed partly received past
-    /// `partial_input_timeout`. Runs at most once per sweep interval.
+    /// Closes connections whose input stayed partly received past the
+    /// partial-input timeout, if set. Runs at most once per sweep interval.
     fn close_partial_input(&mut self, net: &mut NetworkCore) {
-        if self.connections.is_empty() {
+        let Self { connections, free, config, partial_input, .. } = self;
+        let Some((timeout, sweep)) = partial_input else { return };
+        if connections.is_empty() {
             return;
         }
         let now = Instant::now();
-        if !self.partial_input_sweep.fired_at(now) {
+        if !sweep.fired_at(now) {
             return;
         }
-        let Self { connections, free, config, partial_input_timeout, .. } = self;
         connections.retain(|&token, connection| {
-            let expired = connection.stalled(now, *partial_input_timeout);
+            let expired = connection.stalled(now, *timeout);
             if expired {
                 net.disconnect(token);
                 release(connection, free, config);
