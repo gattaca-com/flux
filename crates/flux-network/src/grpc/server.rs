@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, fmt, io, net::SocketAddr};
 
 use bytes::BytesMut;
-use flux_timing::{IngestionTime, Instant};
+use flux_timing::{Duration, IngestionTime, Instant, Repeater};
 use http::{HeaderMap, StatusCode};
 use mio::Token;
 use rustc_hash::FxHashMap;
@@ -102,6 +102,8 @@ struct Call {
     /// finish before routing.
     routed: bool,
     decoder: MessageDecoder,
+    /// When the partly received message in `decoder` began arriving.
+    partial_since: Instant,
     credit: u32,
     input_closed: bool,
     streaming: bool,
@@ -153,6 +155,7 @@ impl Call {
             metadata,
             routed: false,
             decoder: MessageDecoder::new(limit),
+            partial_since: Instant::ZERO,
             credit: 0,
             input_closed: false,
             streaming: false,
@@ -278,6 +281,7 @@ impl Call {
             return;
         }
         let Self { metadata, routed, decoder, out, .. } = self;
+        let had_partial = decoder.partial();
         let mut response = None;
         let mut extra = false;
         let result = decoder.receive(data, end, |message| {
@@ -293,12 +297,20 @@ impl Call {
             let request = Request { metadata, message };
             response = Some(route(&request, &mut PayloadBuf::new(out)));
         });
+        if !had_partial && self.decoder.partial() {
+            self.partial_since = read.internal();
+        }
         match response {
             Some(Response::Message) => {
                 let length = self.out.len() - 5;
-                // No `ends`: only streams lag.
-                self.out[..5].copy_from_slice(&prefix(length));
-                self.finish(&Status::ok());
+                if u32::try_from(length).is_ok() {
+                    // No `ends`: only streams lag.
+                    self.out[..5].copy_from_slice(&prefix(length));
+                    self.finish(&Status::ok());
+                } else {
+                    self.out = Vec::new();
+                    self.finish(&Status::new(Code::ResourceExhausted, "unary reply too large"));
+                }
             }
             Some(Response::Status(status)) => {
                 self.out.clear();
@@ -393,6 +405,9 @@ struct Connection {
     input: Vec<u8>,
     /// When the read holding the first byte of `input` was received.
     input_received_at: IngestionTime,
+    /// When the client preface and SETTINGS start counting against the
+    /// timeout: on accept, or once the TLS handshake deadline has passed.
+    setup_from: Instant,
     peer: SocketAddr,
     tls: bool,
     calls: FxHashMap<u32, Call>,
@@ -431,6 +446,11 @@ fn release(connection: &mut Connection, free: &mut Vec<Call>, config: &GrpcConfi
     connection.pending.clear();
 }
 
+/// Sweeps at most once a second, or once per timeout if shorter.
+fn sweep_for(timeout: Duration) -> Repeater {
+    Repeater::every(timeout.min(Duration::from_secs(1)))
+}
+
 fn mark(id: u32, call: &mut Call, pending: &mut Vec<u32>) {
     if !call.pending {
         call.pending = true;
@@ -439,6 +459,19 @@ fn mark(id: u32, call: &mut Call, pending: &mut Vec<u32>) {
 }
 
 impl Connection {
+    /// The client preface and SETTINGS, a partly received frame, header block
+    /// or request message has waited `timeout`. Open streams between messages
+    /// do not count.
+    fn stalled(&self, now: Instant, timeout: Duration) -> bool {
+        let expired = |since: Instant| timeout <= now.saturating_sub(since);
+        (!self.h2.peer_settings_received() && expired(self.setup_from)) ||
+            self.h2.incomplete_headers_at().is_some_and(|at| expired(at.internal())) ||
+            (!self.input.is_empty() && expired(self.input_received_at.internal())) ||
+            self.calls.values().any(|call| {
+                call.trailers.is_none() && call.decoder.partial() && expired(call.partial_since)
+            })
+    }
+
     fn receive(
         &mut self,
         token: Token,
@@ -630,6 +663,10 @@ pub struct GrpcServer {
     /// `GrpcConfig::pooled_calls`.
     free: Vec<Call>,
     fields: ResponseFields,
+    /// See [`Self::set_max_connections`].
+    max_connections: usize,
+    /// [`Self::set_partial_input_timeout`] and the repeater pacing its sweep.
+    partial_input: Option<(Duration, Repeater)>,
 }
 
 impl GrpcServer {
@@ -651,7 +688,35 @@ impl GrpcServer {
             dirty: Vec::new(),
             free,
             fields: ResponseFields::new(),
+            max_connections: usize::MAX,
+            partial_input: None,
         })
+    }
+
+    /// Caps concurrent connections, TLS handshakes included, in each of the
+    /// server's plain and TLS groups; see [`NetworkCore::set_max_connections`].
+    /// Unset, connections are unlimited. The cap bounds resources: it does not
+    /// stop idle connections, or streams that never send a message, from
+    /// holding slots.
+    pub fn set_max_connections(&mut self, net: &mut NetworkCore, max: usize) {
+        self.max_connections = max;
+        for group in std::iter::once(self.plain).chain(self.tls) {
+            net.set_max_connections(group, max);
+        }
+    }
+
+    /// Closes a connection whose client preface and SETTINGS, or a partly
+    /// received frame, header block or request message, stay incomplete for
+    /// `timeout`. Unset, no connection is closed for this. The preface time
+    /// starts on accept, or for TLS once the handshake deadline has passed.
+    /// Streams idle between complete messages do not count. A message's time
+    /// starts with the first read that leaves it incomplete and progress does
+    /// not extend it, so it bounds a whole message's transfer: allow for large
+    /// requests over slow links. Expiry is checked at most once a second, or
+    /// once per timeout if shorter. Panics if `timeout` is zero.
+    pub fn set_partial_input_timeout(&mut self, timeout: Duration) {
+        assert!(Duration::ZERO < timeout, "partial_input_timeout must be positive");
+        self.partial_input = Some((timeout, sweep_for(timeout)));
     }
 
     fn group_config(config: GrpcConfig) -> TcpGroupConfig {
@@ -687,7 +752,12 @@ impl GrpcServer {
                 "gRPC TLS requires only h2 ALPN",
             ));
         }
-        let group = *self.tls.get_or_insert_with(|| net.add_group(Self::group_config(self.config)));
+        let (grpc_config, max) = (self.config, self.max_connections);
+        let group = *self.tls.get_or_insert_with(|| {
+            let group = net.add_group(Self::group_config(grpc_config));
+            net.set_max_connections(group, max);
+            group
+        });
         net.listen_tls(group, addr, config).map(drop)
     }
 
@@ -714,10 +784,16 @@ impl GrpcServer {
                 let h2 = http2::ServerConnection::new(self.config.http2)
                     .expect("validated HTTP/2 configuration");
                 let tls = Some(group) == self.tls;
+                let mut setup_from = Instant::now();
+                if tls {
+                    // `Accepted` precedes the handshake, which has its own deadline.
+                    setup_from += Self::group_config(self.config).handshake_timeout;
+                }
                 let connection = self.connections.entry(token).insert_entry(Connection {
                     h2,
                     input: Vec::new(),
                     input_received_at: IngestionTime::default(),
+                    setup_from,
                     peer: peer_addr,
                     tls,
                     calls: FxHashMap::default(),
@@ -857,10 +933,33 @@ impl GrpcServer {
         self.connections.is_empty()
     }
 
+    /// Closes connections whose input stayed partly received past the
+    /// partial-input timeout, if set. Runs at most once per sweep interval.
+    fn close_partial_input(&mut self, net: &mut NetworkCore) {
+        let Self { connections, free, config, partial_input, .. } = self;
+        let Some((timeout, sweep)) = partial_input else { return };
+        if connections.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if !sweep.fired_at(now) {
+            return;
+        }
+        connections.retain(|&token, connection| {
+            let expired = connection.stalled(now, *timeout);
+            if expired {
+                net.disconnect(token);
+                release(connection, free, config);
+            }
+            !expired
+        });
+    }
+
     /// Advances calls and writes each connection's output to TCP. Call once
     /// per iteration after `on_event`, even without events, so queued sends
     /// and finishes go out.
     pub fn drive(&mut self, net: &mut NetworkCore) {
+        self.close_partial_input(net);
         let Self { connections, dirty, free, fields, config, .. } = self;
         let mut i = 0;
         while i < dirty.len() {

@@ -304,7 +304,9 @@ impl<'a> Request<'a> {
 }
 
 pub enum Response {
-    /// The reply payload the route serialized, followed by `OK`.
+    /// The reply payload the route serialized, followed by `OK`. A payload
+    /// longer than `u32::MAX` bytes is discarded and the call finishes with
+    /// `RESOURCE_EXHAUSTED`.
     Message,
     /// Finish without a message; the reply payload is discarded.
     Status(Status),
@@ -415,6 +417,11 @@ impl MessageDecoder {
         Self { limit: max_message_size, prefix: [0; 5], prefix_len: 0, message: Vec::new() }
     }
 
+    /// Part of a message, its prefix included, has arrived.
+    fn partial(&self) -> bool {
+        self.prefix_len != 0 || !self.message.is_empty()
+    }
+
     /// Ready for a new stream, keeping reassembly capacity.
     fn reset(&mut self) {
         self.prefix_len = 0;
@@ -459,7 +466,7 @@ impl MessageDecoder {
             }
             self.prefix_len = 0;
         }
-        if end_stream && (self.prefix_len != 0 || !self.message.is_empty()) {
+        if end_stream && self.partial() {
             return Err(Status::new(Code::Internal, "truncated gRPC message"));
         }
         Ok(())

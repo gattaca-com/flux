@@ -344,13 +344,27 @@ fn client_calls_reply_and_finish_with_their_status() {
 fn received_at_is_when_the_headers_frame_started_arriving() {
     let mut harness = Harness::new(GrpcConfig::default());
     let mut client = harness.connect(65535);
-    let wire = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    // Accept and the preface are done before the timed request.
+    client.transport.send(&request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi")));
+    client.run(&mut harness, echo, ended(1));
+    let wire = request(3, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
     let start = Nanos::now();
-    // The HEADERS frame's first bytes, read on their own.
+    // The HEADERS frame's first bytes, read on their own, then a gap.
     client.transport.send(&wire[..4]);
-    let gap = Duration::from_millis(20);
-    let end = Instant::now() + gap;
-    while Instant::now() < end {
+    let (mut read, end) = (0, Instant::now() + TIMEOUT);
+    while read < 4 {
+        assert!(Instant::now() < end, "first bytes never read");
+        harness.net.poll_with(|event| {
+            if let crate::NetworkEvent::Message { payload, .. } = &event {
+                read += payload.len();
+            }
+            harness.server.on_event(&event, echo);
+        });
+        harness.server.drive(&mut harness.net);
+    }
+    let gap = flux_timing::Duration::from_millis(20);
+    let end = flux_timing::Instant::now() + gap;
+    while flux_timing::Instant::now() < end {
         harness.server.poll(&mut harness.net, echo);
     }
     let rest_sent = Nanos::now();
@@ -362,7 +376,7 @@ fn received_at_is_when_the_headers_frame_started_arriving() {
             timing = Some((request.received_at(), request.receive_duration()));
             echo(request, reply)
         },
-        ended(1),
+        ended(3),
     );
     let (received_at, receive_duration) = timing.unwrap();
     let received_at = received_at.real();
@@ -370,7 +384,7 @@ fn received_at_is_when_the_headers_frame_started_arriving() {
         start <= received_at && received_at < rest_sent,
         "{start:?} {received_at:?} {rest_sent:?}"
     );
-    assert!(receive_duration.0 >= gap.as_nanos() as u64, "{receive_duration:?}");
+    assert!(gap <= receive_duration, "{receive_duration:?}");
 }
 
 #[test]
@@ -591,6 +605,85 @@ fn connection_request_buffers_are_bounded_across_streams() {
         assert_eq!(client.stream(id)[0].field("grpc-status"), Some("8"));
     }
     assert!(ids[..32].iter().all(|&id| client.stream(id).is_empty()));
+}
+
+#[test]
+fn listeners_share_the_connection_cap_until_a_slot_frees() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let other_addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    harness.server.listen(&mut harness.net, other_addr).unwrap();
+    let mut first = harness.connect(65535);
+    let complete = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    first.transport.send(&complete);
+    first.run(&mut harness, echo, ended(1));
+    // Set while `first` is open, so the cap counts it.
+    harness.server.set_max_connections(&mut harness.net, 1);
+
+    harness.addr = other_addr;
+    let mut refused = harness.connect(65535);
+    refused.run(&mut harness, echo, |got| got.contains(&(0, Got::Closed)));
+
+    drop(first);
+    let end = Instant::now() + TIMEOUT;
+    while !harness.server.is_idle() {
+        assert!(Instant::now() < end, "connection never disconnected");
+        harness.server.poll(&mut harness.net, echo);
+    }
+    let mut next = harness.connect(65535);
+    next.transport.send(&complete);
+    next.run(&mut harness, echo, ended(1));
+}
+
+#[test]
+fn incomplete_requests_close_the_connection_at_the_deadline() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    harness.server.set_partial_input_timeout(flux_timing::Duration::from_millis(50));
+    let mut partial_frame = harness.connect(65535);
+    let mut partial_headers = harness.connect(65535);
+    let mut partial_message = harness.connect(65535);
+    let mut partial_prefix = harness.connect(65535);
+    let mut open_request = harness.connect(65535);
+    let silent = TcpStream::connect(harness.addr).unwrap();
+    let mut partial_preface = TcpStream::connect(harness.addr).unwrap();
+    partial_preface.write_all(&http2::CLIENT_PREFACE[..10]).unwrap();
+    let path = "/test.Echo/Unary";
+    let mut head = headers(1, path, "application/grpc", false);
+    partial_frame.transport.send(&head[..8]);
+    head[4] &= !flags::END_HEADERS;
+    partial_headers.transport.send(&head);
+    let mut body = headers(1, path, "application/grpc", false);
+    frame(&mut body, kind::DATA, 0, 1, &framed(b"hi")[..6]);
+    partial_message.transport.send(&body);
+    let mut prefix = headers(1, path, "application/grpc", false);
+    frame(&mut prefix, kind::DATA, 0, 1, &framed(b"hi")[..3]);
+    partial_prefix.transport.send(&prefix);
+    let mut open = headers(1, "/test.Feed/Subscribe", "application/grpc", false);
+    frame(&mut open, kind::DATA, 0, 1, &framed(b""));
+    open_request.transport.send(&open);
+    open_request.run(&mut harness, |_, _| Response::Stream, |got| !got.is_empty());
+
+    for client in
+        [&mut partial_frame, &mut partial_headers, &mut partial_message, &mut partial_prefix]
+    {
+        client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
+    }
+    for mut socket in [silent, partial_preface] {
+        socket.set_nonblocking(true).unwrap();
+        let end = Instant::now() + TIMEOUT;
+        let mut buf = [0; 256];
+        loop {
+            assert!(Instant::now() < end, "connection in setup never closed");
+            harness.server.poll(&mut harness.net, |_, _| unreachable!());
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Err(e) if e.kind() != ErrorKind::WouldBlock => break,
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
+    open_request.transport.send(&request(3, path, "application/grpc", Some(b"hi")));
+    open_request.run(&mut harness, echo, ended(3));
+    assert_eq!(open_request.stream(3).last().unwrap().field("grpc-status"), Some("0"));
 }
 
 #[test]
