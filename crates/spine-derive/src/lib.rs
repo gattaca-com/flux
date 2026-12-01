@@ -19,7 +19,8 @@ enum FromSpineArg {
 struct FromSpineArgs {
     app_name: FromSpineArg,
     per_producer_consumer_timers: bool,
-    session_start: bool,
+    /// `Some(true)` session, `Some(false)` live, `None` unset.
+    session_start: Option<bool>,
 }
 
 impl Parse for FromSpineArg {
@@ -80,7 +81,7 @@ impl Parse for FromSpineArgs {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let app_name: FromSpineArg = input.parse()?;
         let mut per_producer_consumer_timers = false;
-        let mut session_start = false;
+        let mut session_start = None;
 
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -117,8 +118,8 @@ impl Parse for FromSpineArgs {
                 input.parse::<Token![=]>()?;
                 let value: LitStr = input.parse()?;
                 session_start = match value.value().as_str() {
-                    "session" => true,
-                    "live" => false,
+                    "session" => Some(true),
+                    "live" => Some(false),
                     _ => {
                         return Err(syn::Error::new_spanned(
                             value,
@@ -141,8 +142,8 @@ impl Parse for FromSpineArgs {
 
 fn get_queue_config(
     attrs: &[Attribute],
-    mut session_start: bool,
-) -> (bool, Option<Expr>, bool, Option<Expr>, bool, bool) {
+    mut session_start: Option<bool>,
+) -> (bool, Option<Expr>, bool, Option<Expr>, bool, Option<bool>) {
     let mut is_gather = false;
     let mut size_expr: Option<Expr> = None;
     let mut is_spmc = false;
@@ -181,8 +182,8 @@ fn get_queue_config(
                     parenthesized!(content in meta.input);
                     let s: LitStr = content.parse()?;
                     session_start = match s.value().as_str() {
-                        "session" => true,
-                        "live" => false,
+                        "session" => Some(true),
+                        "live" => Some(false),
                         _ => {
                             return Err(
                                 meta.error(r#"expected `start("live")` or `start("session")`"#)
@@ -220,11 +221,12 @@ fn get_queue_config(
 /// - `size(..)`: queue capacity (default `2usize.pow(15)`).
 /// - `flavour("spmc")`: SPMC queue instead of MPMC.
 /// - `mtu(..)`: dcache-backed queue with the given max frame size.
-/// - `start("session")`: a broadcast consumer's first read starts where the
-///   queue was when this process opened the spine, at most half the ring back;
-///   meant for one-shot start-up messages. A tile overrides it with
-///   `SpineAdapter::set_start`. The default is the spine's `start`, else
-///   `start("live")`, the producer's next write.
+/// - `start("session")`: a consumer's first read starts where the queue was
+///   when this process opened the spine, at most half the ring back; meant for
+///   one-shot start-up messages. `start("live")`: at the producer's next write.
+///   A tile overrides it with `SpineAdapter::set_start`. The default is the
+///   spine's `start`, else live for a broadcast consumer and count 0 for a
+///   collaborative group. A group's start is set by its first reader.
 /// - `gather`: drain this queue into a `BlobCache` via the generated
 ///   `GatherQueues` impl; every gathered type must implement
 ///   `HasVersionedLeaves` and the crate needs a direct `flux-gather`
@@ -278,16 +280,17 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
             let (is_gather, _size_expr_opt, _is_spmc, mtu_expr, gather_with_args, session_start) =
                 get_queue_config(&field.attrs, spine_session_start);
             let attach_consumer = |attach: proc_macro2::TokenStream| {
-                if session_start {
-                    quote! {
-                        #field_ident : {
-                            let mut c = #attach;
-                            c.inner.set_start(::flux::communication::queue::StartPosition::Session);
-                            c
-                        }
+                let start = match session_start {
+                    Some(true) => quote! { ::flux::communication::queue::StartPosition::Session },
+                    Some(false) => quote! { ::flux::communication::queue::StartPosition::Live },
+                    None => return quote! { #field_ident : #attach },
+                };
+                quote! {
+                    #field_ident : {
+                        let mut c = #attach;
+                        c.inner.set_start(#start);
+                        c
                     }
-                } else {
-                    quote! { #field_ident : #attach }
                 }
             };
 
