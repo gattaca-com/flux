@@ -857,6 +857,15 @@ impl NetworkCore {
         tcp.max_read_bytes_per_poll = max_read_bytes.max(1);
     }
 
+    /// Caps concurrent accepted connections across a TCP group's listeners,
+    /// TLS handshakes included; connections accepted past it are closed and
+    /// counted in a warning at most every 10 seconds. Unset, a group accepts
+    /// without limit. Panics for a UDP group.
+    pub fn set_max_connections(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.set_max_connections(max);
+    }
+
     /// Bytes queued behind the socket for a TCP connection, or `None` if it
     /// cannot take writes (unknown, UDP, closing, or mid TLS handshake). Lets a
     /// producer keep its own backlog instead of growing this one.

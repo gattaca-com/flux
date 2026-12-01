@@ -24,7 +24,7 @@ const INITIAL_CONNECTION_CAPACITY: usize = 8;
 const INITIAL_LISTENER_CAPACITY: usize = 2;
 const INITIAL_RX_BUFFER_SIZE: usize = 32 * 1024;
 const INITIAL_SEND_BUFFER_SIZE: usize = 32 * 1024;
-const BACKLOG_WARNING_INTERVAL_SECS: u64 = 10;
+const WARNING_INTERVAL_SECS: u64 = 10;
 
 pub const DEFAULT_TCP_USER_TIMEOUT_MS: u32 = 10_000;
 const DEFAULT_TCP_KEEPALIVE_IDLE_SECS: libc::c_int = 5;
@@ -230,6 +230,16 @@ pub(crate) struct TcpManager {
     tls_buffer: Vec<u8>,
     /// See [`crate::NetworkCore::set_max_read_bytes_per_poll`].
     pub(crate) max_read_bytes_per_poll: usize,
+    accept_limit: AcceptLimit,
+}
+
+/// [`crate::NetworkCore::set_max_connections`]: accepted connections open
+/// now, and those refused since the last warning.
+struct AcceptLimit {
+    max: usize,
+    active: usize,
+    refused: usize,
+    warnings: Repeater,
 }
 
 impl TcpManager {
@@ -282,6 +292,12 @@ impl TcpManager {
             send_buffer: Vec::with_capacity(INITIAL_SEND_BUFFER_SIZE),
             tls_buffer: Vec::new(),
             max_read_bytes_per_poll: usize::MAX,
+            accept_limit: AcceptLimit {
+                max: usize::MAX,
+                active: 0,
+                refused: 0,
+                warnings: Repeater::every(Duration::from_secs(WARNING_INTERVAL_SECS)),
+            },
         }
     }
 
@@ -312,6 +328,16 @@ impl TcpManager {
         F: for<'a> FnMut(Event<RxPayload<'a>>),
     {
         let mut work = self.drain_pending_disconnects(handler);
+        let limit = &mut self.accept_limit;
+        if limit.refused != 0 && limit.warnings.fired() {
+            let refused = std::mem::take(&mut limit.refused);
+            warn!(
+                group = self.config.name,
+                max_connections = limit.max,
+                refused,
+                "tcp connection limit reached",
+            );
+        }
         for index in 0..self.listeners.len() {
             self.listeners[index].accepts_this_poll = 0;
             if self.listeners[index].accept_deferred {
@@ -367,7 +393,14 @@ impl TcpManager {
         self.by_token.get(&token).copied()
     }
 
+    pub(crate) fn set_max_connections(&mut self, max: usize) {
+        self.accept_limit.max = max;
+    }
+
     fn push_connection(&mut self, connection: Connection) -> usize {
+        if connection.kind == ConnectionKind::Accepted {
+            self.accept_limit.active += 1;
+        }
         let index = self.connections.len();
         self.by_token.insert(connection.token, index);
         self.connections.push(connection);
@@ -376,6 +409,9 @@ impl TcpManager {
 
     fn swap_remove_connection(&mut self, index: usize) -> Connection {
         let removed = self.connections.swap_remove(index);
+        if removed.kind == ConnectionKind::Accepted {
+            self.accept_limit.active -= 1;
+        }
         self.by_token.remove(&removed.token);
         if let Some(moved) = self.connections.get(index) {
             self.by_token.insert(moved.token, index);
@@ -772,6 +808,11 @@ impl TcpManager {
                 }
             };
             self.listeners[listener_index].accepts_this_poll += 1;
+            let limit = &mut self.accept_limit;
+            if limit.max <= limit.active {
+                limit.refused += 1;
+                continue;
+            }
             #[cfg(feature = "tls")]
             let tls = match &self.listeners[listener_index].tls {
                 Some(config) => match Session::accept(config.clone()) {
@@ -1803,7 +1844,7 @@ impl ByteQueue {
         }
         if self
             .last_warning
-            .is_some_and(|last| last.elapsed() < Duration::from_secs(BACKLOG_WARNING_INTERVAL_SECS))
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(WARNING_INTERVAL_SECS))
         {
             return;
         }

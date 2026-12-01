@@ -261,6 +261,12 @@ impl ServerConnection {
         self.goaway_last.is_some() || self.failed
     }
 
+    /// When a header block left incomplete by its CONTINUATION frames began
+    /// arriving.
+    pub(crate) fn incomplete_headers_at(&self) -> Option<IngestionTime> {
+        self.headers.as_ref().map(|block| block.received_at)
+    }
+
     /// Process complete frames and return the number of input bytes consumed.
     /// `received_at` is when the first byte of `input` arrived; requests
     /// report it for their HEADERS frame.

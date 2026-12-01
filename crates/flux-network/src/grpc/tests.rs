@@ -594,6 +594,80 @@ fn connection_request_buffers_are_bounded_across_streams() {
 }
 
 #[test]
+fn listeners_share_the_connection_cap_until_a_slot_frees() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let other_addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    harness.server.listen(&mut harness.net, other_addr).unwrap();
+    let mut first = harness.connect(65535);
+    let complete = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    first.transport.send(&complete);
+    first.run(&mut harness, echo, ended(1));
+    // Set while `first` is open, so the cap counts it.
+    harness.server.set_max_connections(&mut harness.net, 1);
+
+    harness.addr = other_addr;
+    let mut refused = harness.connect(65535);
+    refused.run(&mut harness, echo, |got| got.contains(&(0, Got::Closed)));
+
+    drop(first);
+    let end = Instant::now() + TIMEOUT;
+    loop {
+        assert!(Instant::now() < end, "connection never disconnected");
+        let mut disconnected = false;
+        harness.net.poll_with(|event| {
+            disconnected |= matches!(event, crate::NetworkEvent::Disconnected {
+                group: _,
+                token: _,
+                peer_addr: _,
+            });
+            harness.server.on_event(&event, echo);
+        });
+        harness.server.drive(&mut harness.net);
+        if disconnected {
+            break;
+        }
+    }
+    let mut next = harness.connect(65535);
+    next.transport.send(&complete);
+    next.run(&mut harness, echo, ended(1));
+}
+
+#[test]
+fn incomplete_requests_close_the_connection_at_the_deadline() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    harness.server.set_partial_input_timeout(flux_timing::Duration::from_millis(50));
+    let mut partial_frame = harness.connect(65535);
+    let mut partial_headers = harness.connect(65535);
+    let mut partial_message = harness.connect(65535);
+    let mut partial_prefix = harness.connect(65535);
+    let mut open_request = harness.connect(65535);
+    let path = "/test.Echo/Unary";
+    let mut head = headers(1, path, "application/grpc", false);
+    partial_frame.transport.send(&head[..8]);
+    head[4] &= !flags::END_HEADERS;
+    partial_headers.transport.send(&head);
+    let mut body = headers(1, path, "application/grpc", false);
+    frame(&mut body, kind::DATA, 0, 1, &framed(b"hi")[..6]);
+    partial_message.transport.send(&body);
+    let mut prefix = headers(1, path, "application/grpc", false);
+    frame(&mut prefix, kind::DATA, 0, 1, &framed(b"hi")[..3]);
+    partial_prefix.transport.send(&prefix);
+    let mut open = headers(1, "/test.Feed/Subscribe", "application/grpc", false);
+    frame(&mut open, kind::DATA, 0, 1, &framed(b""));
+    open_request.transport.send(&open);
+    open_request.run(&mut harness, |_, _| Response::Stream, |got| !got.is_empty());
+
+    for client in
+        [&mut partial_frame, &mut partial_headers, &mut partial_message, &mut partial_prefix]
+    {
+        client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
+    }
+    open_request.transport.send(&request(3, path, "application/grpc", Some(b"hi")));
+    open_request.run(&mut harness, echo, ended(3));
+    assert_eq!(open_request.stream(3).last().unwrap().field("grpc-status"), Some("0"));
+}
+
+#[test]
 fn closed_connections_return_calls_to_the_shared_pool() {
     let mut harness = Harness::new(GrpcConfig { pooled_calls: 4, ..GrpcConfig::default() });
     let mut client = harness.connect(65535);
