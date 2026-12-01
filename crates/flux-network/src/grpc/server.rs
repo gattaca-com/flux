@@ -704,7 +704,10 @@ impl GrpcServer {
 
     /// How long a partly received frame, header block or request message may
     /// stay incomplete before its connection is closed; 10 seconds unless set.
-    /// Streams idle between complete messages do not count.
+    /// Streams idle between complete messages do not count. The time runs from
+    /// the first byte and progress does not extend it, so it bounds a whole
+    /// message's transfer: raise it for large requests over slow links. Zero
+    /// closes any connection with partly received input at the next sweep.
     pub fn set_partial_input_timeout(&mut self, timeout: Duration) {
         self.partial_input_timeout = timeout;
         self.partial_input_sweep = sweep_for(timeout);
