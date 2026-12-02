@@ -43,6 +43,21 @@ impl Kept<'_> {
         }
     }
 
+    fn visit_type_step(&self) -> Tokens {
+        let (v, ty) = (self.variant, self.ty);
+        quote! {
+            if <#ty as ::flux_versioned_types::HasVersionedLeaves>::visit_leaf_type(
+                name,
+                &mut ::flux_versioned_types::leaves::WrapLeafType {
+                    visitor: &mut *visitor,
+                    wrap: Self::#v as fn(#ty) -> Self,
+                },
+            ) {
+                return true;
+            }
+        }
+    }
+
     fn decompress_step(&self) -> Tokens {
         let ty = self.ty;
         quote! {
@@ -118,6 +133,7 @@ fn checks(family: &str, kept: &[Kept<'_>]) -> Tokens {
     quote! { #(#pairs)* }
 }
 
+#[allow(clippy::too_many_lines)]
 fn generate(input: &DeriveInput) -> syn::Result<Tokens> {
     let Data::Enum(data) = &input.data else {
         return Err(syn::Error::new_spanned(
@@ -140,6 +156,7 @@ fn generate(input: &DeriveInput) -> syn::Result<Tokens> {
         let names = k.names();
         quote! { #names.len() }
     });
+    let visit_type_steps = kept.iter().map(Kept::visit_type_step);
     let decode_steps = kept.iter().map(Kept::decode_step);
     let decompress_steps = kept.iter().map(Kept::decompress_step);
     let decode_range_steps = kept.iter().map(Kept::decode_range_step);
@@ -177,6 +194,13 @@ fn generate(input: &DeriveInput) -> syn::Result<Tokens> {
                     #(#visit_kept,)*
                     #(#visit_skipped,)*
                 }
+            }
+            fn visit_leaf_type<V: ::flux_versioned_types::VisitorLeafType<Self>>(
+                name: &str,
+                visitor: &mut V,
+            ) -> bool {
+                #(#visit_type_steps)*
+                false
             }
             fn decode_blob<U: ::flux_versioned_types::Versioned>(
                 blob: &::flux_versioned_types::Blob,

@@ -49,11 +49,35 @@ pub trait VisitorVersionedLeaf {
     fn visit_leaf<L: Versioned>(&mut self, leaf: &L);
 }
 
+/// Takes the leaf type a wire name resolves to, with how its values become
+/// `F`.
+pub trait VisitorLeafType<F> {
+    fn visit_leaf_type<L: Versioned>(&mut self, wrap: impl Fn(L) -> F);
+}
+
+/// `visitor` behind one variant of family `F`, which `wrap` builds from `S`.
+#[doc(hidden)]
+pub struct WrapLeafType<'a, V, S, F> {
+    pub visitor: &'a mut V,
+    pub wrap: fn(S) -> F,
+}
+
+impl<V: VisitorLeafType<F>, S, F> VisitorLeafType<S> for WrapLeafType<'_, V, S, F> {
+    fn visit_leaf_type<L: Versioned>(&mut self, into: impl Fn(L) -> S) {
+        let wrap = self.wrap;
+        self.visitor.visit_leaf_type::<L>(move |leaf| wrap(into(leaf)));
+    }
+}
+
 pub trait HasVersionedLeaves: Copy {
     /// Wire name of every leaf position reachable from this type.
     const LEAF_NAMES: &'static [&'static str];
 
     fn visit_leaf<V: VisitorVersionedLeaf>(&self, visitor: &mut V);
+
+    /// Hands `visitor` the leaf type at wire name `name`; false when no leaf
+    /// position has that name.
+    fn visit_leaf_type<V: VisitorLeafType<Self>>(name: &str, visitor: &mut V) -> bool;
 
     /// `None` when `blob`'s name and type match none of this type's positions.
     fn decode_blob<U: Versioned>(blob: &Blob, scratch: &mut Scratch) -> Option<Decoded<U, Self>>;

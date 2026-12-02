@@ -179,6 +179,16 @@ fn leaf_impl(last: &Ident, name_tokens: &TokenStream2) -> TokenStream2 {
             ) {
                 visitor.visit_leaf(self);
             }
+            fn visit_leaf_type<V: ::flux_versioned_types::VisitorLeafType<Self>>(
+                name: &str,
+                visitor: &mut V,
+            ) -> bool {
+                let named = name == #name_tokens;
+                if named {
+                    visitor.visit_leaf_type::<Self>(|leaf| leaf);
+                }
+                named
+            }
             fn decode_blob<U: ::flux_versioned_types::Versioned>(
                 blob: &::flux_versioned_types::Blob,
                 scratch: &mut ::flux_versioned_types::Scratch,
