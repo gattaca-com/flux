@@ -213,7 +213,7 @@ fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_f
                 #[cfg(target_os = "linux")]
                 if let Some(waiter) = &mut waiter {
                     let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));
-                    crate::park::SIGNAL.wait(waiter, expected, &fds, timeout);
+                    waiter.wait(expected, &fds, timeout);
                 }
                 // Without eventfds only a tile with nothing else to wait
                 // on can park.

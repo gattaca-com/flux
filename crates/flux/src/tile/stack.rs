@@ -185,11 +185,11 @@ impl<A: Runnable, S: FluxSpine, T: Tile<S>> Runnable for Stacked<A, S, T> {
 /// between members lands in the same turn.
 ///
 /// Each member keeps its own adapter, metrics and span. A long member turn
-/// delays every other member.
+/// delays every other member. No member's `loop_body` runs until every
+/// member's `try_init` has returned true.
 pub struct TileStack<M> {
     name: TileName,
     config: TileConfig,
-    metrics: Option<TileMetrics>,
     members: M,
 }
 
@@ -197,7 +197,7 @@ impl TileStack<()> {
     /// `config` applies to the stack's thread. Its metrics flag also covers
     /// every member, and its loop pacing applies to the whole turn.
     pub fn new(name: &str, config: TileConfig) -> Self {
-        Self { name: TileName::from_str_truncate(name), config, metrics: None, members: () }
+        Self { name: TileName::from_str_truncate(name), config, members: () }
     }
 }
 
@@ -212,21 +212,26 @@ impl<M: Runnable> TileStack<M> {
         TileStack {
             name: self.name,
             config: self.config,
-            metrics: self.metrics,
             members: Stacked { rest: self.members, span, tile: Box::new(tile) },
         }
     }
 }
 
-impl<M: Runnable> Runnable for TileStack<M> {
+struct RunningStack<M> {
+    members: M,
+    metrics: Option<TileMetrics>,
+    min_loop_duration: Option<Duration>,
+}
+
+impl<M: Runnable> Runnable for RunningStack<M> {
     fn try_init(&mut self) -> bool {
         self.members.try_init()
     }
 
     #[inline]
     fn turn(&mut self) -> bool {
-        let Self { config, metrics, members, .. } = self;
-        paced_turn(metrics, config.min_loop_duration, IngestionTime::now, || members.turn())
+        let Self { members, metrics, min_loop_duration } = self;
+        paced_turn(metrics, *min_loop_duration, IngestionTime::now, || members.turn())
     }
 
     #[cfg(feature = "park")]
@@ -258,12 +263,13 @@ pub fn attach_stack<'a, S: FluxSpine, M: Runnable + 'a>(
 /// The stack's whole life as one closure, like
 /// [`tile_runner`](super::tile_runner).
 pub fn stack_runner<'a, S: FluxSpine, M: Runnable + 'a>(
-    mut stack: TileStack<M>,
+    stack: TileStack<M>,
     spine: &mut ScopedSpine<'a, '_, S>,
 ) -> impl FnOnce() + Send + use<'a, S, M> {
+    let TileStack { name, config, members } = stack;
     let stop_flag = spine.stop_flag.clone();
-    let config = stack.config.clone();
-    stack.metrics =
-        config.metrics.then(|| TileMetrics::new(spine.spine.base_dir(), S::app_name(), stack.name));
-    move || run(stack.name, stack, &config, &stop_flag)
+    let metrics =
+        config.metrics.then(|| TileMetrics::new(spine.spine.base_dir(), S::app_name(), name));
+    let running = RunningStack { members, metrics, min_loop_duration: config.min_loop_duration };
+    move || run(name, running, &config, &stop_flag)
 }

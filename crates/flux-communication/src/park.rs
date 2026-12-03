@@ -53,14 +53,71 @@ impl WakerSlot {
 #[cfg(target_os = "linux")]
 const SLOT_BUSY: RawFd = -1;
 #[cfg(target_os = "linux")]
-const SLOT_FREE: RawFd = -2;
-
-/// A thread's registration with [`Signal::wait`]. Its eventfd is never closed,
-/// so a signaller that read it from a slot never writes to a reused fd.
+const SLOT_NEVER_CLAIMED: RawFd = -2;
 #[cfg(target_os = "linux")]
-pub struct Waiter {
+const SLOT_RELEASED: RawFd = -3;
+#[cfg(target_os = "linux")]
+const NO_EVENTFD: RawFd = -1;
+
+/// A thread's registration with [`Signal`]; dropping it frees the slot.
+#[cfg(target_os = "linux")]
+pub struct Waiter<'a> {
+    signal: &'a Signal,
     slot: usize,
-    eventfd: RawFd,
+    /// The slot's eventfd first, then the fds of the current wait.
+    pollfds: Vec<libc::pollfd>,
+}
+
+#[cfg(target_os = "linux")]
+impl Waiter<'_> {
+    /// Blocks until the counter moves past `expected`, a signal reaches this
+    /// waiter, an fd in `fds` turns readable, or `timeout` passes.
+    pub fn wait(&mut self, expected: u32, fds: &[RawFd], timeout: Option<Duration>) {
+        let slot = &self.signal.waiters[self.slot];
+        slot.store(self.pollfds[0].fd, Ordering::SeqCst);
+        if self.signal.counter.load(Ordering::SeqCst) == expected {
+            self.block(fds, timeout);
+        }
+        // A signaller that still reads the eventfd only causes a spurious wakeup.
+        slot.store(SLOT_BUSY, Ordering::Relaxed);
+    }
+
+    fn block(&mut self, fds: &[RawFd], timeout: Option<Duration>) {
+        self.pollfds.truncate(1);
+        self.pollfds.extend(fds.iter().map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }));
+        let timeout = timeout.map(|timeout| libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        });
+        let timeout = timeout.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: `pollfds` and `timeout` outlive the call. An interrupted
+        // wait only returns early.
+        unsafe {
+            libc::ppoll(
+                self.pollfds.as_mut_ptr(),
+                self.pollfds.len() as libc::nfds_t,
+                timeout,
+                std::ptr::null(),
+            )
+        };
+        let eventfd = &self.pollfds[0];
+        if eventfd.revents & libc::POLLIN != 0 {
+            let mut count = 0u64;
+            // SAFETY: reads 8 bytes into a live u64; the fd is non-blocking.
+            unsafe { libc::read(eventfd.fd, (&raw mut count).cast(), 8) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.signal.waiters[self.slot].store(SLOT_RELEASED, Ordering::Release);
+    }
 }
 
 pub struct Signal {
@@ -68,9 +125,15 @@ pub struct Signal {
     /// Lets `signal` skip `FUTEX_WAKE` while no thread is in `park`.
     #[cfg(target_os = "linux")]
     futex_parked: AtomicU32,
-    /// Claimed in order and never freed, so the first free slot ends a scan.
+    /// Claimed lowest first, and a released slot never returns to
+    /// `SLOT_NEVER_CLAIMED`, so the first such slot ends a scan.
     #[cfg(target_os = "linux")]
     waiters: [AtomicI32; MAX_THREAD_WAITERS],
+    /// Created on a slot's first claim and closed only when the `Signal`
+    /// drops, so a signaller that read an fd from a released slot never
+    /// writes to a reused fd. `NO_EVENTFD` until then.
+    #[cfg(target_os = "linux")]
+    eventfds: [AtomicI32; MAX_THREAD_WAITERS],
     reserved_wakers: AtomicUsize,
     published_wakers: AtomicUsize,
     wakers: [WakerSlot; MAX_SIGNAL_WAKERS],
@@ -95,7 +158,9 @@ impl Signal {
             #[cfg(target_os = "linux")]
             futex_parked: AtomicU32::new(0),
             #[cfg(target_os = "linux")]
-            waiters: [const { AtomicI32::new(SLOT_FREE) }; MAX_THREAD_WAITERS],
+            waiters: [const { AtomicI32::new(SLOT_NEVER_CLAIMED) }; MAX_THREAD_WAITERS],
+            #[cfg(target_os = "linux")]
+            eventfds: [const { AtomicI32::new(NO_EVENTFD) }; MAX_THREAD_WAITERS],
             reserved_wakers: AtomicUsize::new(0),
             published_wakers: AtomicUsize::new(0),
             wakers: [const { WakerSlot::uninit() }; MAX_SIGNAL_WAKERS],
@@ -125,7 +190,7 @@ impl Signal {
         {
             for slot in &self.waiters {
                 let eventfd = slot.load(Ordering::SeqCst);
-                if eventfd == SLOT_FREE {
+                if eventfd == SLOT_NEVER_CLAIMED {
                     break;
                 }
                 if eventfd >= 0 {
@@ -228,67 +293,32 @@ impl Signal {
 
 #[cfg(target_os = "linux")]
 impl Signal {
-    pub fn add_waiter(&self) -> Waiter {
-        // SAFETY: no pointer arguments.
-        let eventfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        assert!(eventfd >= 0, "eventfd: {}", std::io::Error::last_os_error());
-        // SeqCst keeps a signaller that stopped at this free slot ordered
-        // before any later `wait` through it or a slot after it.
+    pub fn add_waiter(&self) -> Waiter<'_> {
+        // SeqCst keeps a signaller that stopped at this never-claimed slot
+        // ordered before any later `wait` through it or a slot after it.
         let slot = self
             .waiters
             .iter()
             .position(|slot| {
-                slot.compare_exchange(SLOT_FREE, SLOT_BUSY, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
+                let state = slot.load(Ordering::SeqCst);
+                (state == SLOT_NEVER_CLAIMED || state == SLOT_RELEASED) &&
+                    slot.compare_exchange(state, SLOT_BUSY, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
             })
             .unwrap_or_else(|| panic!("more than {MAX_THREAD_WAITERS} waiters"));
-        Waiter { slot, eventfd }
-    }
-
-    /// Blocks until the counter moves past `expected`, a signal reaches
-    /// `waiter`, an fd in `fds` turns readable, or `timeout` passes.
-    pub fn wait(
-        &self,
-        waiter: &mut Waiter,
-        expected: u32,
-        fds: &[RawFd],
-        timeout: Option<Duration>,
-    ) {
-        const MAX_FDS: usize = 16;
-        assert!(fds.len() < MAX_FDS, "more than {} wait fds", MAX_FDS - 1);
-
-        let slot = &self.waiters[waiter.slot];
-        let eventfd = waiter.eventfd;
-        slot.store(eventfd, Ordering::SeqCst);
-        if self.counter.load(Ordering::SeqCst) == expected {
-            let mut pollfds =
-                [libc::pollfd { fd: eventfd, events: libc::POLLIN, revents: 0 }; MAX_FDS];
-            for (pollfd, &fd) in pollfds[1..].iter_mut().zip(fds) {
-                pollfd.fd = fd;
-            }
-            let timeout = timeout.map(|timeout| libc::timespec {
-                tv_sec: timeout.as_secs() as libc::time_t,
-                tv_nsec: timeout.subsec_nanos() as libc::c_long,
-            });
-            let timeout = timeout.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-            // SAFETY: `pollfds` and `timeout` outlive the call. An interrupted
-            // wait only returns early.
-            unsafe {
-                libc::ppoll(
-                    pollfds.as_mut_ptr(),
-                    fds.len() as libc::nfds_t + 1,
-                    timeout,
-                    std::ptr::null(),
-                )
-            };
-            if pollfds[0].revents & libc::POLLIN != 0 {
-                let mut count = 0u64;
-                // SAFETY: reads 8 bytes into a live u64; the fd is non-blocking.
-                unsafe { libc::read(eventfd, (&raw mut count).cast(), 8) };
-            }
+        // Only the slot's owner touches its eventfd, and the claim above
+        // orders this after the last owner's release.
+        let mut eventfd = self.eventfds[slot].load(Ordering::Relaxed);
+        if eventfd == NO_EVENTFD {
+            // SAFETY: no pointer arguments.
+            eventfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            assert!(eventfd >= 0, "eventfd: {}", std::io::Error::last_os_error());
+            self.eventfds[slot].store(eventfd, Ordering::Relaxed);
         }
-        // A signaller that still reads the eventfd only causes a spurious wakeup.
-        slot.store(SLOT_BUSY, Ordering::Relaxed);
+        // A count left by the slot's last waiter costs one spurious wakeup.
+        let mut pollfds = Vec::with_capacity(16);
+        pollfds.push(libc::pollfd { fd: eventfd, events: libc::POLLIN, revents: 0 });
+        Waiter { signal: self, slot, pollfds }
     }
 }
 
@@ -300,6 +330,16 @@ impl Drop for Signal {
             // SAFETY: `published_wakers` is the initialized prefix.
             unsafe {
                 slot.drop_initialized();
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        for eventfd in &mut self.eventfds {
+            let eventfd = *eventfd.get_mut();
+            if eventfd != NO_EVENTFD {
+                // SAFETY: the `Signal` owns it, and `&mut self` rules out a
+                // waiter or signaller still using it.
+                unsafe { libc::close(eventfd) };
             }
         }
     }
