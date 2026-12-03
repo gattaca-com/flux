@@ -15,7 +15,7 @@
 
 use std::{
     io::{self, Write as _},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -251,9 +251,35 @@ impl WsNetwork {
         path: &str,
         headers: &[(&str, &str)],
     ) -> Token {
+        self.connect_with(net, addr, None, path, headers)
+    }
+    /// Like [`Self::connect`] but every dial binds `local_ip` as the source
+    /// address, across redials too. Panics when `local_ip` and `addr` are of
+    /// different families.
+    pub fn connect_from(
+        &mut self,
+        net: &mut NetworkCore,
+        addr: SocketAddr,
+        local_ip: IpAddr,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Token {
+        self.connect_with(net, addr, Some(local_ip), path, headers)
+    }
+    fn connect_with(
+        &mut self,
+        net: &mut NetworkCore,
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Token {
         let handshake = handshake(&addr.to_string(), path, headers);
         let group = self.group(net);
-        let token = net.connect(group, addr);
+        let token = match local_ip {
+            Some(local_ip) => net.connect_from(group, addr, local_ip),
+            None => net.connect(group, addr),
+        };
         self.track_outbound(token, addr, handshake)
     }
     /// Like [`Self::connect`] but negotiates TLS once the TCP connect
@@ -269,7 +295,32 @@ impl WsNetwork {
         path: &str,
         headers: &[(&str, &str)],
     ) -> Token {
-        let host = match (server.parse::<std::net::IpAddr>(), addr.port()) {
+        self.connect_tls_with(net, addr, None, server, path, headers)
+    }
+    /// [`Self::connect_tls`] from `local_ip`; see [`Self::connect_from`].
+    #[cfg(feature = "tls")]
+    pub fn connect_tls_from(
+        &mut self,
+        net: &mut NetworkCore,
+        addr: SocketAddr,
+        local_ip: IpAddr,
+        server: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Token {
+        self.connect_tls_with(net, addr, Some(local_ip), server, path, headers)
+    }
+    #[cfg(feature = "tls")]
+    fn connect_tls_with(
+        &mut self,
+        net: &mut NetworkCore,
+        addr: SocketAddr,
+        local_ip: Option<IpAddr>,
+        server: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Token {
+        let host = match (server.parse::<IpAddr>(), addr.port()) {
             (Ok(_), _) => addr.to_string(),
             (Err(_), 443) => server.to_owned(),
             (Err(_), port) => format!("{server}:{port}"),
@@ -277,7 +328,10 @@ impl WsNetwork {
         let handshake = handshake(&host, path, headers);
         let session = crate::tls::Session::new(server);
         let group = self.group(net);
-        let token = net.connect_tls(group, addr, session);
+        let token = match local_ip {
+            Some(local_ip) => net.connect_tls_from(group, addr, local_ip, session),
+            None => net.connect_tls(group, addr, session),
+        };
         self.track_outbound(token, addr, handshake)
     }
     fn track_outbound(&mut self, token: Token, addr: SocketAddr, handshake: Vec<u8>) -> Token {
