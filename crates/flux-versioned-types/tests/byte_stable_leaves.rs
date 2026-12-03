@@ -1,7 +1,7 @@
 use flux::{type_hash::TypeHash, type_hash_derive::type_hash_lock};
 use flux_versioned_types::{
     DecodeError, HasVersionedLeaves, Versioned, VersionedDeserialize, VersionedLeaves,
-    VisitorVersionedLeaf,
+    VisitorLeafType, VisitorVersionedLeaf,
     byte_stable::{slice_as_bytes, words_as_bytes_mut},
     leaves::name_is_path_component,
     versioned_enum, versioned_struct,
@@ -160,6 +160,24 @@ fn family_visit_reaches_leaf() {
     assert_eq!(fam2, fam);
     let fam3: Family = Kind::A.into();
     assert_eq!(fam3, Family::K(Kind::A));
+}
+
+struct Wrapped(Option<Family>);
+
+impl VisitorLeafType<Family> for Wrapped {
+    fn visit_leaf_type<L: Versioned>(&mut self, wrap: impl Fn(L) -> Family) {
+        let leaf = [Leaf { slot: 5, extra: 0, flags: 0 }];
+        let mut read = L::decode_versions(Leaf::TYPE_HASH, slice_as_bytes(&leaf), 1).unwrap();
+        self.0 = read.pop().map(wrap);
+    }
+}
+
+#[test]
+fn family_visit_type_wraps_nested_leaf() {
+    let mut wrapped = Wrapped(None);
+    assert!(Family::visit_leaf_type(Leaf::NAME, |f| f, &mut wrapped));
+    assert_eq!(wrapped.0, Some(Family::S(Sub::A(Leaf { slot: 5, extra: 0, flags: 0 }))));
+    assert!(!Family::visit_leaf_type("Missing", |f| f, &mut Wrapped(None)));
 }
 
 #[test]
