@@ -55,29 +55,23 @@ pub trait VisitorLeafType<F> {
     fn visit_leaf_type<L: Versioned>(&mut self, wrap: impl Fn(L) -> F);
 }
 
-/// `visitor` behind one variant of family `F`, which `wrap` builds from `S`.
-#[doc(hidden)]
-pub struct WrapLeafType<'a, V, S, F> {
-    pub visitor: &'a mut V,
-    pub wrap: fn(S) -> F,
-}
-
-impl<V: VisitorLeafType<F>, S, F> VisitorLeafType<S> for WrapLeafType<'_, V, S, F> {
-    fn visit_leaf_type<L: Versioned>(&mut self, into: impl Fn(L) -> S) {
-        let wrap = self.wrap;
-        self.visitor.visit_leaf_type::<L>(move |leaf| wrap(into(leaf)));
-    }
-}
-
 pub trait HasVersionedLeaves: Copy {
     /// Wire name of every leaf position reachable from this type.
     const LEAF_NAMES: &'static [&'static str];
 
     fn visit_leaf<V: VisitorVersionedLeaf>(&self, visitor: &mut V);
 
-    /// Hands `visitor` the leaf type at wire name `name`; false when no leaf
-    /// position has that name.
-    fn visit_leaf_type<V: VisitorLeafType<Self>>(name: &str, visitor: &mut V) -> bool;
+    /// Hands `visitor` the leaf type at wire name `name`, with `wrap` applied
+    /// after the variants that lead to it; false when no leaf position has
+    /// that name. Pass `|f| f` to get values of `Self`. The derive and the
+    /// versioned macros generate it; the default finds no leaf.
+    fn visit_leaf_type<F, V: VisitorLeafType<F>>(
+        _name: &str,
+        _wrap: impl Fn(Self) -> F,
+        _visitor: &mut V,
+    ) -> bool {
+        false
+    }
 
     /// `None` when `blob`'s name and type match none of this type's positions.
     fn decode_blob<U: Versioned>(blob: &Blob, scratch: &mut Scratch) -> Option<Decoded<U, Self>>;

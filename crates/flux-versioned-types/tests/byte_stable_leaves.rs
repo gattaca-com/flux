@@ -175,9 +175,9 @@ impl VisitorLeafType<Family> for Wrapped {
 #[test]
 fn family_visit_type_wraps_nested_leaf() {
     let mut wrapped = Wrapped(None);
-    assert!(Family::visit_leaf_type(Leaf::NAME, &mut wrapped));
+    assert!(Family::visit_leaf_type(Leaf::NAME, |f| f, &mut wrapped));
     assert_eq!(wrapped.0, Some(Family::S(Sub::A(Leaf { slot: 5, extra: 0, flags: 0 }))));
-    assert!(!Family::visit_leaf_type("Missing", &mut Wrapped(None)));
+    assert!(!Family::visit_leaf_type("Missing", |f| f, &mut Wrapped(None)));
 }
 
 #[test]

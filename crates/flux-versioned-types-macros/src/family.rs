@@ -48,10 +48,8 @@ impl Kept<'_> {
         quote! {
             if <#ty as ::flux_versioned_types::HasVersionedLeaves>::visit_leaf_type(
                 name,
-                &mut ::flux_versioned_types::leaves::WrapLeafType {
-                    visitor: &mut *visitor,
-                    wrap: Self::#v as fn(#ty) -> Self,
-                },
+                |leaf| wrap(Self::#v(leaf)),
+                visitor,
             ) {
                 return true;
             }
@@ -195,8 +193,9 @@ fn generate(input: &DeriveInput) -> syn::Result<Tokens> {
                     #(#visit_skipped,)*
                 }
             }
-            fn visit_leaf_type<V: ::flux_versioned_types::VisitorLeafType<Self>>(
+            fn visit_leaf_type<F, V: ::flux_versioned_types::VisitorLeafType<F>>(
                 name: &str,
+                wrap: impl Fn(Self) -> F,
                 visitor: &mut V,
             ) -> bool {
                 #(#visit_type_steps)*
