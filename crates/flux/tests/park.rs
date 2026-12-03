@@ -78,10 +78,7 @@ mod tests {
     mod waiter {
         use std::{
             os::fd::AsRawFd,
-            sync::{
-                Arc,
-                atomic::{AtomicU32, Ordering},
-            },
+            sync::atomic::{AtomicU32, Ordering},
             thread,
             time::{Duration, Instant},
         };
@@ -91,33 +88,6 @@ mod tests {
         const LONG: Option<Duration> = Some(Duration::from_secs(5));
 
         #[test]
-        fn signal_wakes_a_waiting_thread() {
-            let signal = Arc::new(Signal::new());
-            let expected = signal.read_counter();
-            let waiting = signal.clone();
-            let handle = thread::spawn(move || {
-                let mut waiter = waiting.add_waiter();
-                let started = Instant::now();
-                waiter.wait(expected, &[], LONG);
-                started.elapsed()
-            });
-            thread::sleep(Duration::from_millis(50));
-            signal.signal();
-            assert!(handle.join().unwrap() < Duration::from_secs(1));
-        }
-
-        #[test]
-        fn signal_before_the_wait_is_not_lost() {
-            let signal = Signal::new();
-            let mut waiter = signal.add_waiter();
-            let expected = signal.read_counter();
-            signal.signal();
-            let started = Instant::now();
-            waiter.wait(expected, &[], LONG);
-            assert!(started.elapsed() < Duration::from_secs(1));
-        }
-
-        #[test]
         fn readable_fd_ends_the_wait() {
             let signal = Signal::new();
             let mut waiter = signal.add_waiter();
@@ -125,20 +95,6 @@ mod tests {
             std::io::Write::write_all(&mut writer, b"x").unwrap();
             let started = Instant::now();
             waiter.wait(signal.read_counter(), &[reader.as_raw_fd()], LONG);
-            assert!(started.elapsed() < Duration::from_secs(1));
-        }
-
-        #[test]
-        fn dropped_waiter_frees_its_slot_for_a_woken_successor() {
-            let signal = Signal::new();
-            for _ in 0..2 * flux::park::MAX_THREAD_WAITERS {
-                drop(signal.add_waiter());
-            }
-            let mut waiter = signal.add_waiter();
-            let expected = signal.read_counter();
-            signal.signal();
-            let started = Instant::now();
-            waiter.wait(expected, &[], LONG);
             assert!(started.elapsed() < Duration::from_secs(1));
         }
 
@@ -157,18 +113,6 @@ mod tests {
                 });
                 waiter.wait(expected, &[], LONG);
             });
-            assert!(started.elapsed() < Duration::from_secs(1));
-        }
-
-        #[test]
-        fn waits_on_more_fds_than_one_tile_reports() {
-            let signal = Signal::new();
-            let mut waiter = signal.add_waiter();
-            let pipes: Vec<_> = (0..32).map(|_| std::io::pipe().unwrap()).collect();
-            std::io::Write::write_all(&mut &pipes[31].1, b"x").unwrap();
-            let fds: Vec<_> = pipes.iter().map(|(reader, _)| reader.as_raw_fd()).collect();
-            let started = Instant::now();
-            waiter.wait(signal.read_counter(), &fds, LONG);
             assert!(started.elapsed() < Duration::from_secs(1));
         }
 

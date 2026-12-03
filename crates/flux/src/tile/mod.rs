@@ -77,8 +77,9 @@ impl TileConfig {
         self
     }
 
-    /// Parked tiles wake only on spine producer signals; never for tiles that
-    /// poll sockets or disk.
+    /// Parks the tile when a loop does no work. It wakes on a spine producer
+    /// signal and, on Linux, on what it reports in [`Tile::wait_sources`].
+    /// Elsewhere a tile that reports any fd or deadline does not park.
     pub fn with_park(mut self) -> Self {
         self.park = true;
         self
@@ -167,10 +168,15 @@ where
     let stop_flag = spine.stop_flag.clone();
     let name = tile.name();
     let tile = AttachedTile::connect(tile, spine, config.metrics, config.min_loop_duration);
-    move || run(name, tile, &config, &stop_flag)
+    move || run(name, Box::new(tile), &config, &stop_flag)
 }
 
-fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_flag: &AtomicUsize) {
+fn run<M: Runnable>(
+    name: TileName,
+    mut runnable: Box<M>,
+    config: &TileConfig,
+    stop_flag: &AtomicUsize,
+) {
     let _span = span!(Level::INFO, "", tile = %name).entered();
     thread_boot(&config.cores, config.thread_niceness);
     // The default 50 us slack makes every timed wait end ~50 us late.
@@ -181,7 +187,7 @@ fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_f
     };
 
     #[cfg(all(feature = "park", target_os = "linux"))]
-    let mut waiter = config.park.then(|| crate::park::SIGNAL.add_waiter());
+    let mut waiter = None;
 
     while !runnable.try_init() {
         if stop_flag.load(Ordering::Relaxed) != 0 {
@@ -210,16 +216,19 @@ fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_f
             if config.park && !worked && runnable.can_park() {
                 fds.clear();
                 let deadline = runnable.wait_sources(&mut fds);
-                #[cfg(target_os = "linux")]
-                if let Some(waiter) = &mut waiter {
-                    let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));
-                    waiter.wait(expected, &fds, timeout);
-                }
-                // Without eventfds only a tile with nothing else to wait
-                // on can park.
-                #[cfg(not(target_os = "linux"))]
                 if fds.is_empty() && deadline.is_none() {
                     crate::park::SIGNAL.park(expected);
+                } else {
+                    // Without eventfds only a tile with nothing else to
+                    // wait on can park.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let timeout =
+                            deadline.map(|at| at.saturating_duration_since(Instant::now()));
+                        waiter
+                            .get_or_insert_with(|| crate::park::SIGNAL.add_waiter())
+                            .wait(expected, &fds, timeout);
+                    }
                 }
             }
             expected = crate::park::SIGNAL.read_counter();
