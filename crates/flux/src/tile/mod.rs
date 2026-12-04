@@ -168,15 +168,10 @@ where
     let stop_flag = spine.stop_flag.clone();
     let name = tile.name();
     let tile = AttachedTile::connect(tile, spine, config.metrics, config.min_loop_duration);
-    move || run(name, Box::new(tile), &config, &stop_flag)
+    move || run(name, tile, &config, &stop_flag)
 }
 
-fn run<M: Runnable>(
-    name: TileName,
-    mut runnable: Box<M>,
-    config: &TileConfig,
-    stop_flag: &AtomicUsize,
-) {
+fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_flag: &AtomicUsize) {
     let _span = span!(Level::INFO, "", tile = %name).entered();
     thread_boot(&config.cores, config.thread_niceness);
     // The default 50 us slack makes every timed wait end ~50 us late.

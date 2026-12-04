@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// What a runner thread drives: one tile, or a stack of them.
-pub(crate) trait Runnable: Send {
+pub trait Runnable: Send {
     fn try_init(&mut self) -> bool;
     /// Runs one loop and reports whether it did work.
     fn turn(&mut self) -> bool;
@@ -20,10 +20,10 @@ pub(crate) trait Runnable: Send {
     fn can_park(&self) -> bool;
     #[cfg(feature = "park")]
     fn wait_sources(&mut self, fds: &mut Vec<RawFd>) -> Option<Instant>;
-    fn teardown(self: Box<Self>);
+    fn teardown(self);
 }
 
-pub(crate) struct AttachedTile<S: FluxSpine, T> {
+pub struct AttachedTile<S: FluxSpine, T> {
     tile: T,
     adapter: SpineAdapter<S>,
     metrics: Option<TileMetrics>,
@@ -81,8 +81,8 @@ impl<S: FluxSpine, T: Tile<S>> Runnable for AttachedTile<S, T> {
         self.tile.wait_sources(fds)
     }
 
-    fn teardown(self: Box<Self>) {
-        let Self { tile, mut adapter, .. } = *self;
+    fn teardown(self) {
+        let Self { tile, mut adapter, .. } = self;
         tile.teardown(&mut adapter);
     }
 }
@@ -106,6 +106,75 @@ fn paced_turn(
     worked
 }
 
+impl Runnable for () {
+    fn try_init(&mut self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn turn(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "park")]
+    fn can_park(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "park")]
+    fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
+        None
+    }
+
+    fn teardown(self) {}
+}
+
+/// A tile layered on the earlier members of a stack. The tile is boxed so the
+/// stack moves as a few pointers.
+pub struct Stacked<A, S: FluxSpine, T> {
+    rest: A,
+    span: Span,
+    tile: Box<AttachedTile<S, T>>,
+}
+
+/// Never inlined, so the thread's stack holds one tile's frame at a time.
+#[inline(never)]
+fn isolated<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Earlier tiles first; teardown in reverse.
+impl<A: Runnable, S: FluxSpine, T: Tile<S>> Runnable for Stacked<A, S, T> {
+    /// Every tile gets a call each round, so none waits on another's
+    /// `loop_body` before its own `try_init` returns.
+    #[inline]
+    fn try_init(&mut self) -> bool {
+        self.rest.try_init() & isolated(|| self.span.in_scope(|| self.tile.try_init()))
+    }
+
+    #[inline]
+    fn turn(&mut self) -> bool {
+        self.rest.turn() | isolated(|| self.tile.turn())
+    }
+
+    #[cfg(feature = "park")]
+    fn can_park(&self) -> bool {
+        self.rest.can_park() && self.tile.can_park()
+    }
+
+    #[cfg(feature = "park")]
+    fn wait_sources(&mut self, fds: &mut Vec<RawFd>) -> Option<Instant> {
+        let rest = self.rest.wait_sources(fds);
+        let own = isolated(|| self.span.in_scope(|| self.tile.wait_sources(fds)));
+        rest.into_iter().chain(own).min()
+    }
+
+    fn teardown(self) {
+        isolated(|| self.span.in_scope(|| (*self.tile).teardown()));
+        self.rest.teardown();
+    }
+}
+
 /// Tiles that share one thread: each turn runs every member once, in the
 /// order they were added. Add producers before their consumers so a message
 /// between members lands in the same turn.
@@ -114,87 +183,73 @@ fn paced_turn(
 /// `wait_sources` and `teardown`; `loop_body` runs in the stack's span. A long
 /// member turn delays every other member. No member's `loop_body` runs until
 /// every member's `try_init` has returned true.
-pub struct TileStack<'a> {
+pub struct TileStack<M> {
     name: TileName,
     config: TileConfig,
-    members: Vec<Member<'a>>,
+    members: M,
 }
 
-struct Member<'a> {
-    span: Span,
-    tile: Box<dyn Runnable + 'a>,
-}
-
-impl<'a> TileStack<'a> {
+impl TileStack<()> {
     /// `config` applies to the stack's thread. Its metrics flag also covers
     /// every member, and its loop pacing applies to the whole turn.
     pub fn new(name: &str, config: TileConfig) -> Self {
-        Self { name: TileName::from_str_truncate(name), config, members: Vec::new() }
-    }
-
-    pub fn add<S: FluxSpine + 'a, T: Tile<S> + 'a>(
-        mut self,
-        tile: T,
-        spine: &mut ScopedSpine<'a, '_, S>,
-    ) -> Self {
-        let span = span!(parent: None, Level::INFO, "", tile = %tile.name());
-        let tile = AttachedTile::connect(tile, spine, self.config.metrics, None);
-        self.members.push(Member { span, tile: Box::new(tile) });
-        self
+        Self { name: TileName::from_str_truncate(name), config, members: () }
     }
 }
 
-struct RunningStack<'a> {
-    members: Vec<Member<'a>>,
+impl<M: Runnable> TileStack<M> {
+    pub fn add<'a, S: FluxSpine, T: Tile<S> + 'a>(
+        self,
+        tile: T,
+        spine: &mut ScopedSpine<'a, '_, S>,
+    ) -> TileStack<Stacked<M, S, T>> {
+        let span = span!(parent: None, Level::INFO, "", tile = %tile.name());
+        let tile = AttachedTile::connect(tile, spine, self.config.metrics, None);
+        TileStack {
+            name: self.name,
+            config: self.config,
+            members: Stacked { rest: self.members, span, tile: Box::new(tile) },
+        }
+    }
+}
+
+struct RunningStack<M> {
+    members: M,
     metrics: Option<TileMetrics>,
     min_loop_duration: Option<Duration>,
 }
 
-impl Runnable for RunningStack<'_> {
-    /// Every member gets a call each round, so none waits on another's
-    /// `loop_body` before its own `try_init` returns.
+impl<M: Runnable> Runnable for RunningStack<M> {
     fn try_init(&mut self) -> bool {
-        let mut ready = true;
-        for member in &mut self.members {
-            ready &= member.span.in_scope(|| member.tile.try_init());
-        }
-        ready
+        self.members.try_init()
     }
 
     #[inline]
     fn turn(&mut self) -> bool {
         let Self { members, metrics, min_loop_duration } = self;
-        paced_turn(metrics, *min_loop_duration, IngestionTime::now, || {
-            let mut worked = false;
-            for member in members.iter_mut() {
-                worked |= member.tile.turn();
-            }
-            worked
-        })
+        paced_turn(metrics, *min_loop_duration, IngestionTime::now, || members.turn())
     }
 
     #[cfg(feature = "park")]
     fn can_park(&self) -> bool {
-        self.members.iter().all(|member| member.tile.can_park())
+        self.members.can_park()
     }
 
     #[cfg(feature = "park")]
     fn wait_sources(&mut self, fds: &mut Vec<RawFd>) -> Option<Instant> {
-        self.members
-            .iter_mut()
-            .filter_map(|member| member.span.in_scope(|| member.tile.wait_sources(fds)))
-            .min()
+        self.members.wait_sources(fds)
     }
 
-    fn teardown(self: Box<Self>) {
-        for Member { span, tile } in self.members.into_iter().rev() {
-            span.in_scope(|| tile.teardown());
-        }
+    fn teardown(self) {
+        self.members.teardown();
     }
 }
 
 /// Runs the stack's members on one spawned thread, until the stop flag is set.
-pub fn attach_stack<'a, S: FluxSpine>(stack: TileStack<'a>, spine: &mut ScopedSpine<'a, '_, S>) {
+pub fn attach_stack<'a, S: FluxSpine, M: Runnable + 'a>(
+    stack: TileStack<M>,
+    spine: &mut ScopedSpine<'a, '_, S>,
+) {
     let name = stack.name;
     let stack_size = stack.config.stack_size;
     let run = stack_runner(stack, spine);
@@ -203,14 +258,14 @@ pub fn attach_stack<'a, S: FluxSpine>(stack: TileStack<'a>, spine: &mut ScopedSp
 
 /// The stack's whole life as one closure, like
 /// [`tile_runner`](super::tile_runner).
-pub fn stack_runner<'a, S: FluxSpine>(
-    stack: TileStack<'a>,
+pub fn stack_runner<'a, S: FluxSpine, M: Runnable + 'a>(
+    stack: TileStack<M>,
     spine: &mut ScopedSpine<'a, '_, S>,
-) -> impl FnOnce() + Send + use<'a, S> {
+) -> impl FnOnce() + Send + use<'a, S, M> {
     let TileStack { name, config, members } = stack;
     let stop_flag = spine.stop_flag.clone();
     let metrics =
         config.metrics.then(|| TileMetrics::new(spine.spine.base_dir(), S::app_name(), name));
     let running = RunningStack { members, metrics, min_loop_duration: config.min_loop_duration };
-    move || run(name, Box::new(running), &config, &stop_flag)
+    move || run(name, running, &config, &stop_flag)
 }
