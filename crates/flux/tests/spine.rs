@@ -7,7 +7,7 @@ use flux::{
     communication::{ShmemData, cleanup_shmem},
     persistence::Persistable,
     spine::{SpineAdapter, SpineQueue},
-    tile::{Tile, TileConfig, TileInfo, TileName, attach_tile},
+    tile::{Tile, TileConfig, TileInfo, TileName, TileStack, attach_stack, attach_tile},
 };
 use flux_timing::Duration;
 use flux_utils::directories::{shmem_dir_data_with_base, shmem_dir_queues_with_base};
@@ -359,5 +359,69 @@ fn on_attach_subscribes_before_runner_starts() {
     });
     assert_eq!(attached.load(Ordering::Relaxed), 1);
     assert_eq!(received.load(Ordering::Relaxed), 42);
+    cleanup_shmem(tmp.path());
+}
+
+#[test]
+fn stack_delivers_within_a_turn_and_tears_down_in_reverse() {
+    struct Source {
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        sent: bool,
+    }
+
+    impl Tile<TestSpine> for Source {
+        fn loop_body(&mut self, adapter: &mut SpineAdapter<TestSpine>) {
+            if !std::mem::replace(&mut self.sent, true) {
+                adapter.produce(MsgA(7));
+            }
+        }
+
+        fn teardown(self, _: &mut SpineAdapter<TestSpine>) {
+            self.log.lock().unwrap().push("source");
+        }
+    }
+
+    struct Sink {
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        turns: u64,
+        received_on_turn: Arc<AtomicU64>,
+    }
+
+    impl Tile<TestSpine> for Sink {
+        fn on_attach(&mut self, adapter: &mut SpineAdapter<TestSpine>) {
+            adapter.subscribe_broadcast::<MsgA>();
+        }
+
+        fn loop_body(&mut self, adapter: &mut SpineAdapter<TestSpine>) {
+            self.turns += 1;
+            let mut got = false;
+            adapter.consume(|_: MsgA, _| got = true);
+            if got {
+                self.received_on_turn.store(self.turns, Ordering::Relaxed);
+                adapter.request_stop_scope();
+            }
+        }
+
+        fn teardown(self, _: &mut SpineAdapter<TestSpine>) {
+            self.log.lock().unwrap().push("sink");
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut spine = TestSpine::new_with_base_dir(tmp.path(), None);
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received_on_turn = Arc::new(AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        let mut scoped = flux::spine::ScopedSpine::new(&mut spine, scope, None, None);
+        let stack = TileStack::new("stack", TileConfig::background(None, None).without_metrics())
+            .add(Source { log: log.clone(), sent: false }, &mut scoped)
+            .add(
+                Sink { log: log.clone(), turns: 0, received_on_turn: received_on_turn.clone() },
+                &mut scoped,
+            );
+        attach_stack(stack, &mut scoped);
+    });
+    assert_eq!(received_on_turn.load(Ordering::Relaxed), 1);
+    assert_eq!(*log.lock().unwrap(), ["sink", "source"]);
     cleanup_shmem(tmp.path());
 }

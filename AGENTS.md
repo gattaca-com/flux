@@ -18,7 +18,7 @@ Success means the smallest complete change that solves the requested problem and
 - Tiles coordinate by message passing, never through `Mutex`-shared coordinators. Never store a `SpineAdapter` in a struct; pass the `&mut SpineAdapter` from `loop_body` down.
 - Keep core modules unconditional unless feature-gating is strongly justified.
 - `TileConfig::new` pins one core. Multi-core pinning is only for background tiles (`background_on_cores`).
-- With the `park` feature, `TileConfig::new` and `with_park()` tiles park; `background*` tiles never do. A parked tile wakes only on spine producer signals, so tiles polling sockets, disk, or timers must not park.
+- With the `park` feature, `TileConfig::new` and `with_park()` tiles park; `background*` tiles never do. A parked tile wakes on spine producer signals and, on Linux, on the fds and deadline it reports in `Tile::wait_sources`. A tile polling sockets, disk, or timers must report them there or not park.
 - Never block on DNS in a tile loop. Resolve with the non-blocking `flux-dns` `Resolver` and pass `SocketAddr`s to `Network`.
 - New code uses zero-copy `Blob`/`ByteStable` encoding, never a serde codec. The bincode types (`VersionedBlob`, `TelemetryWire`, `VersionedDeserialize`, `versioned_deserialize_vec`, `VersionedPersistable`) are legacy; keep them until downstream users migrate, then remove them and the dependency in one change.
 - `flux-gather` is a library of composable parts (`BlobShipper`, `BlobIo`, `BlobReader`, `BlobReceiver`/`BlobConsumer`), not a service. Callers own metadata and flush policy; `#[queue(gather)]` only marks queues.
