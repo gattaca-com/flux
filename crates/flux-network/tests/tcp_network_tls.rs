@@ -66,7 +66,7 @@ const HANDSHAKE_DELAY: Duration = Duration::from_millis(250);
 const HELLO: &[u8] = b"on-connect";
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A length-prefixed frame as the transport writes it.
