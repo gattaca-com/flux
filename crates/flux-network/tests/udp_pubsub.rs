@@ -1234,7 +1234,6 @@ fn broadcast_bursts(drop_every: usize, poll_every: usize, max_lag: u32) {
     let mut received = vec![0u32; PEERS];
     let mut next = 0usize;
     let mut burst = 1usize;
-    // Fails only when the slowest subscriber stops advancing.
     let mut slowest = 0;
     let mut deadline = Instant::now() + STALL_TIMEOUT;
     let mut drops = 0;
