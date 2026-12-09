@@ -867,6 +867,17 @@ impl NetworkCore {
         tcp.set_max_connections(max);
     }
 
+    /// Caps concurrent accepted connections from one peer address across a
+    /// TCP group's listeners, TLS handshakes included. An IPv4-mapped IPv6
+    /// address counts as IPv4, and other IPv6 addresses count by their /64.
+    /// Connections past it are closed and counted in the same warning as
+    /// [`Self::set_max_connections`]. Unset, a peer is limited only by the
+    /// group's cap. Panics for a UDP group.
+    pub fn set_max_connections_per_ip(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.set_max_connections_per_ip(max);
+    }
+
     /// Bytes queued behind the socket for a TCP connection, or `None` if it
     /// cannot take writes (unknown, UDP, closing, or mid TLS handshake). Lets a
     /// producer keep its own backlog instead of growing this one.

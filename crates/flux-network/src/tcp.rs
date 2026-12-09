@@ -233,13 +233,28 @@ pub(crate) struct TcpManager {
     accept_limit: AcceptLimit,
 }
 
-/// [`crate::NetworkCore::set_max_connections`]: accepted connections open
-/// now, and those refused since the last warning.
+/// [`crate::NetworkCore::set_max_connections`] and
+/// [`crate::NetworkCore::set_max_connections_per_ip`]: accepted connections
+/// open now, and those refused since the last warning.
 struct AcceptLimit {
     max: usize,
     active: usize,
     refused: usize,
+    max_per_ip: usize,
+    /// Open accepted connections per [`peer_key`], absent at zero.
+    per_ip: FxHashMap<IpAddr, usize>,
+    refused_per_ip: usize,
     warnings: Repeater,
+}
+
+/// The address a peer's connections count against: an IPv4-mapped IPv6
+/// address as IPv4, other IPv6 addresses by their /64, which one host
+/// usually holds whole.
+fn peer_key(addr: SocketAddr) -> IpAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
+        ip @ IpAddr::V4(_) => ip,
+    }
 }
 
 impl TcpManager {
@@ -296,6 +311,9 @@ impl TcpManager {
                 max: usize::MAX,
                 active: 0,
                 refused: 0,
+                max_per_ip: usize::MAX,
+                per_ip: FxHashMap::default(),
+                refused_per_ip: 0,
                 warnings: Repeater::every(Duration::from_secs(WARNING_INTERVAL_SECS)),
             },
         }
@@ -329,12 +347,15 @@ impl TcpManager {
     {
         let mut work = self.drain_pending_disconnects(handler);
         let limit = &mut self.accept_limit;
-        if limit.refused != 0 && limit.warnings.fired() {
+        if (limit.refused != 0 || limit.refused_per_ip != 0) && limit.warnings.fired() {
             let refused = std::mem::take(&mut limit.refused);
+            let refused_per_ip = std::mem::take(&mut limit.refused_per_ip);
             warn!(
                 group = self.config.name,
                 max_connections = limit.max,
                 refused,
+                max_connections_per_ip = limit.max_per_ip,
+                refused_per_ip,
                 "tcp connection limit reached",
             );
         }
@@ -397,9 +418,14 @@ impl TcpManager {
         self.accept_limit.max = max;
     }
 
+    pub(crate) fn set_max_connections_per_ip(&mut self, max: usize) {
+        self.accept_limit.max_per_ip = max;
+    }
+
     fn push_connection(&mut self, connection: Connection) -> usize {
         if connection.kind == ConnectionKind::Accepted {
             self.accept_limit.active += 1;
+            *self.accept_limit.per_ip.entry(peer_key(connection.peer_addr)).or_default() += 1;
         }
         let index = self.connections.len();
         self.by_token.insert(connection.token, index);
@@ -411,6 +437,13 @@ impl TcpManager {
         let removed = self.connections.swap_remove(index);
         if removed.kind == ConnectionKind::Accepted {
             self.accept_limit.active -= 1;
+            let key = peer_key(removed.peer_addr);
+            if let Some(open) = self.accept_limit.per_ip.get_mut(&key) {
+                *open -= 1;
+                if *open == 0 {
+                    self.accept_limit.per_ip.remove(&key);
+                }
+            }
         }
         self.by_token.remove(&removed.token);
         if let Some(moved) = self.connections.get(index) {
@@ -811,6 +844,10 @@ impl TcpManager {
             let limit = &mut self.accept_limit;
             if limit.max <= limit.active {
                 limit.refused += 1;
+                continue;
+            }
+            if limit.max_per_ip <= limit.per_ip.get(&peer_key(peer_addr)).copied().unwrap_or(0) {
+                limit.refused_per_ip += 1;
                 continue;
             }
             #[cfg(feature = "tls")]

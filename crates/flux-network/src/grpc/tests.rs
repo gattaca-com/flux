@@ -2,7 +2,7 @@
 
 use std::{
     io::{Cursor, ErrorKind, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     ops::ControlFlow,
     time::{Duration, Instant},
 };
@@ -629,6 +629,37 @@ fn listeners_share_the_connection_cap_until_a_slot_frees() {
         assert!(Instant::now() < end, "connection never disconnected");
         harness.server.poll(&mut harness.net, echo);
     }
+    let mut next = harness.connect(65535);
+    next.transport.send(&complete);
+    next.run(&mut harness, echo, ended(1));
+}
+
+#[test]
+fn one_address_holds_at_most_its_connection_limit() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let v4_addr = harness.addr;
+    let v6_addr = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    harness.server.listen(&mut harness.net, v6_addr).unwrap();
+    harness.server.set_max_connections_per_ip(&mut harness.net, 1);
+    let complete = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    let mut first = harness.connect(65535);
+    first.transport.send(&complete);
+    first.run(&mut harness, echo, ended(1));
+
+    let mut refused = harness.connect(65535);
+    refused.run(&mut harness, echo, |got| got.contains(&(0, Got::Closed)));
+    harness.addr = v6_addr;
+    let mut other = harness.connect(65535);
+    other.transport.send(&complete);
+    other.run(&mut harness, echo, ended(1));
+
+    drop((first, other));
+    let end = Instant::now() + TIMEOUT;
+    while !harness.server.is_idle() {
+        assert!(Instant::now() < end, "connections never disconnected");
+        harness.server.poll(&mut harness.net, echo);
+    }
+    harness.addr = v4_addr;
     let mut next = harness.connect(65535);
     next.transport.send(&complete);
     next.run(&mut harness, echo, ended(1));
