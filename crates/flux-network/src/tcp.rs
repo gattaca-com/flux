@@ -230,6 +230,8 @@ pub(crate) struct TcpManager {
     tls_buffer: Vec<u8>,
     /// See [`crate::NetworkCore::set_max_read_bytes_per_poll`].
     pub(crate) max_read_bytes_per_poll: usize,
+    /// See [`crate::NetworkCore::set_max_recv_frame_size`].
+    pub(crate) max_recv_frame_size: usize,
     accept_limit: AcceptLimit,
 }
 
@@ -278,6 +280,7 @@ impl TcpManager {
             "replay requires framed TCP"
         );
         let reconnector = Repeater::every(config.reconnect_interval);
+        let max_recv_frame_size = config.max_frame_size;
         Self {
             config,
             group,
@@ -292,6 +295,7 @@ impl TcpManager {
             send_buffer: Vec::with_capacity(INITIAL_SEND_BUFFER_SIZE),
             tls_buffer: Vec::new(),
             max_read_bytes_per_poll: usize::MAX,
+            max_recv_frame_size,
             accept_limit: AcceptLimit {
                 max: usize::MAX,
                 active: 0,
@@ -918,7 +922,8 @@ impl TcpManager {
 
         let group = self.group;
         let peer_addr = self.connections[index].peer_addr;
-        let (config, max_read) = (&self.config, self.max_read_bytes_per_poll);
+        let (config, max_read, max_frame) =
+            (&self.config, self.max_read_bytes_per_poll, self.max_recv_frame_size);
         let (state, queue_empty) = {
             let connection = &mut self.connections[index];
             let ConnectionState::Connected(stream) = &mut connection.state else { unreachable!() };
@@ -927,6 +932,7 @@ impl TcpManager {
                 event,
                 config,
                 max_read,
+                max_frame,
                 &mut connection.timers,
                 &mut connection.tls,
                 dcache,
@@ -1905,6 +1911,7 @@ impl FramedStream {
         event: &MioEvent,
         config: &TcpGroupConfig,
         max_read: usize,
+        max_frame: usize,
         timers: &mut Option<NetworkTimers>,
         tls: &mut Option<Box<Session>>,
         dcache: Option<&DCache>,
@@ -1918,15 +1925,17 @@ impl FramedStream {
         if event.is_readable() {
             if config.framing == Framing::Raw {
                 // An empty buffer reads as a closed peer. Raw reads at most
-                // `max_frame_size` at a time.
+                // `max_frame` at a time.
                 if self.rx_buffer.bytes.is_empty() {
                     self.rx_buffer
                         .bytes
                         .resize(INITIAL_RX_BUFFER_SIZE.min(config.max_frame_size), 0);
                 }
+                let chunk = self.rx_buffer.bytes.len().min(max_frame);
                 let mut budget = max_read;
                 loop {
-                    match read_plaintext(&mut self.socket, tls, &mut self.rx_buffer.bytes) {
+                    match read_plaintext(&mut self.socket, tls, &mut self.rx_buffer.bytes[..chunk])
+                    {
                         Ok(0) => return StreamState::Disconnected,
                         Ok(read) => {
                             if tls.is_some() &&
@@ -1958,7 +1967,7 @@ impl FramedStream {
                         &mut self.socket,
                         tls,
                         dcache,
-                        config.max_frame_size,
+                        max_frame,
                     ) {
                         Ok(Some((dref, ts))) => {
                             if tls.is_some() &&
@@ -2001,7 +2010,7 @@ impl FramedStream {
                 loop {
                     // Drain buffered frames before reading again. A read can
                     // finish TLS, which must be announced before its plaintext.
-                    let frame_len = match self.rx_buffer.next_frame(config.max_frame_size) {
+                    let frame_len = match self.rx_buffer.next_frame(max_frame) {
                         NextFrame::Ready { start, length, send_ts } => {
                             if let Some(timers) = timers {
                                 if let Some(latency) = &mut timers.latency {
@@ -2018,7 +2027,7 @@ impl FramedStream {
                             warn!(
                                 %self.peer_addr,
                                 payload_len = length,
-                                max_frame_size = config.max_frame_size,
+                                max_frame_size = max_frame,
                                 "tcp frame exceeds configured maximum"
                             );
                             return StreamState::Disconnected;
