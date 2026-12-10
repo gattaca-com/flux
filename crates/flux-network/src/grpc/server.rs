@@ -411,6 +411,9 @@ struct Connection {
     /// When a request last reached the route callback, or a sweep last found
     /// a routed call open; from `setup_from` before either.
     active_at: Instant,
+    /// When the idle GOAWAY was sent; the connection is closed one idle
+    /// timeout later, its final TCP flush included.
+    idle_drain_started: Option<Instant>,
     peer: SocketAddr,
     tls: bool,
     calls: FxHashMap<u32, Call>,
@@ -735,8 +738,12 @@ impl GrpcServer {
     /// Sends GOAWAY to, then closes, a connection that has had no call open
     /// for `timeout`; a client reconnects for its next call. Unset, a
     /// connection may stay idle without limit. A call counts from when its
-    /// request message reaches the route callback until it ends; a request
-    /// still arriving does not, and is bounded by the partial-input timeout.
+    /// request message reaches the route callback until it ends. After
+    /// GOAWAY, streams it already accepted, a request still arriving
+    /// included, can finish; the connection closes once they have, or one
+    /// more `timeout` later, its final TCP flush included, plus the time
+    /// until the next sweep. The partial-input timeout still applies during
+    /// the drain.
     /// Idle time is measured from accept, or for TLS from the handshake
     /// deadline, then from the last request or the last check that found a
     /// call open, so a connection can close up to one check interval early.
@@ -824,6 +831,7 @@ impl GrpcServer {
                     input_received_at: IngestionTime::default(),
                     setup_from,
                     active_at: setup_from,
+                    idle_drain_started: None,
                     peer: peer_addr,
                     tls,
                     calls: FxHashMap::default(),
@@ -977,13 +985,16 @@ impl GrpcServer {
             return;
         }
         connections.retain(|&token, connection| {
-            if partial_input.is_some_and(|timeout| connection.stalled(now, timeout)) {
+            let drain_over = idle
+                .zip(connection.idle_drain_started)
+                .is_some_and(|(timeout, started)| timeout <= now.saturating_sub(started));
+            if drain_over || partial_input.is_some_and(|timeout| connection.stalled(now, timeout)) {
                 net.disconnect(token);
                 release(connection, free, config);
                 return false;
             }
             let Some(timeout) = *idle else { return true };
-            if connection.closing {
+            if connection.closing || connection.idle_drain_started.is_some() {
                 return true;
             }
             if connection.calls.values().any(|call| call.routed) {
@@ -994,9 +1005,7 @@ impl GrpcServer {
                     release(connection, free, config);
                     return false;
                 }
-                // `drive` flushes the GOAWAY, then disconnects and releases
-                // any calls still waiting for their request message.
-                connection.closing = true;
+                connection.idle_drain_started = Some(now);
                 touch(token, connection, dirty);
             }
             true
@@ -1069,8 +1078,14 @@ fn drive_connection(
     let drained =
         connection.closing || (connection.h2.is_draining() && connection.calls.is_empty());
     if drained && connection.h2.output().is_empty() {
-        net.disconnect_when_drained(token);
+        let disconnecting = net.disconnect_when_drained(token);
         release(connection, free, config);
+        // An idle drain keeps its deadline until TCP has flushed and
+        // disconnected, which removes the connection.
+        if disconnecting && connection.idle_drain_started.is_some() {
+            connection.closing = true;
+            return true;
+        }
         return false;
     }
     true
