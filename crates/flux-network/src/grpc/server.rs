@@ -663,6 +663,8 @@ pub struct GrpcServer {
     /// `GrpcConfig::pooled_calls`.
     free: Vec<Call>,
     fields: ResponseFields,
+    /// See [`Self::set_max_connections_per_ip`].
+    max_connections_per_ip: usize,
     /// See [`Self::set_max_connections`].
     max_connections: usize,
     /// [`Self::set_partial_input_timeout`] and the repeater pacing its sweep.
@@ -688,6 +690,7 @@ impl GrpcServer {
             dirty: Vec::new(),
             free,
             fields: ResponseFields::new(),
+            max_connections_per_ip: usize::MAX,
             max_connections: usize::MAX,
             partial_input: None,
         })
@@ -702,6 +705,17 @@ impl GrpcServer {
         self.max_connections = max;
         for group in std::iter::once(self.plain).chain(self.tls) {
             net.set_max_connections(group, max);
+        }
+    }
+
+    /// Caps concurrent connections from one peer address in each of the
+    /// server's plain and TLS groups; see
+    /// [`NetworkCore::set_max_connections_per_ip`]. Unset, a peer is limited
+    /// only by [`Self::set_max_connections`].
+    pub fn set_max_connections_per_ip(&mut self, net: &mut NetworkCore, max: usize) {
+        self.max_connections_per_ip = max;
+        for group in std::iter::once(self.plain).chain(self.tls) {
+            net.set_max_connections_per_ip(group, max);
         }
     }
 
@@ -752,10 +766,12 @@ impl GrpcServer {
                 "gRPC TLS requires only h2 ALPN",
             ));
         }
-        let (grpc_config, max) = (self.config, self.max_connections);
+        let (grpc_config, max, max_per_ip) =
+            (self.config, self.max_connections, self.max_connections_per_ip);
         let group = *self.tls.get_or_insert_with(|| {
             let group = net.add_group(Self::group_config(grpc_config));
             net.set_max_connections(group, max);
+            net.set_max_connections_per_ip(group, max_per_ip);
             group
         });
         net.listen_tls(group, addr, config).map(drop)
