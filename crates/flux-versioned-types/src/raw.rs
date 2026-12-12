@@ -532,8 +532,8 @@ impl BlobCache {
         else {
             return false;
         };
-        let meta_bytes = ByteStable::as_bytes(user_meta);
-        let meta_pad = meta_bytes.len().next_multiple_of(ALIGN);
+        let meta_len = size_of::<U>();
+        let meta_pad = meta_len.next_multiple_of(ALIGN);
         let leaf_off = buf.timestamps.len().next_multiple_of(buf.align as usize);
         let mut plain = Vec::with_capacity(leaf_off + buf.leaves.len());
         plain.extend_from_slice(&buf.timestamps);
@@ -544,7 +544,7 @@ impl BlobCache {
         let header = BlobHeader {
             magic: MAGIC,
             version: FORMAT_VERSION,
-            metadata_len: meta_bytes.len() as u32,
+            metadata_len: meta_len as u32,
             n_messages: buf.n_messages,
             leaf_align: buf.align,
             type_hash: buf.type_hash,
@@ -561,7 +561,7 @@ impl BlobCache {
         self.build.resize(size_of::<BlobHeader>() + meta_pad + comp_pad);
         let (head, tail) = self.build.as_mut_bytes().split_at_mut(size_of::<BlobHeader>());
         head.copy_from_slice(ByteStable::as_bytes(&header));
-        tail[..meta_bytes.len()].copy_from_slice(meta_bytes);
+        ByteStable::copy_to_bytes(user_meta, &mut tail[..meta_len]);
         tail[meta_pad..meta_pad + comp.len()].copy_from_slice(&comp);
         sink(Blob::from_bytes(self.build.as_bytes()).expect("freshly built blob is valid"));
         true
@@ -596,7 +596,12 @@ impl VisitorVersionedLeaf for Push<'_> {
             buf.publish_t_last = buf.publish_t_last.max(publish);
         }
         buf.timestamps.extend_from_slice(ByteStable::as_bytes(&timestamp));
-        buf.leaves.extend_from_slice(ByteStable::as_bytes(leaf));
+        let leaf_size = size_of::<L>();
+        buf.leaves.reserve(leaf_size);
+        let old_len = buf.leaves.len();
+        leaf.write_bytes(&mut buf.leaves.spare_capacity_mut()[..leaf_size]);
+        // Safety: `ByteStable::write_bytes` initialized all `leaf_size` bytes.
+        unsafe { buf.leaves.set_len(old_len + leaf_size) };
         buf.n_messages += 1;
     }
 }
