@@ -48,6 +48,18 @@ impl<T: Copy> Seqlock<T> {
             return Err(ReadError::Empty);
         }
 
+        self.read_validated(result, expected_version)
+    }
+
+    /// Copy the payload after the caller has already observed
+    /// `version == expected_version` with `Acquire` ordering, then re-verify
+    /// that `version` has not advanced.
+    #[inline]
+    pub(crate) fn read_validated(
+        &self,
+        result: &mut T,
+        expected_version: u64,
+    ) -> Result<(), ReadError> {
         compiler_fence(Ordering::AcqRel);
         *result = unsafe { *self.data.get() };
         compiler_fence(Ordering::AcqRel);
