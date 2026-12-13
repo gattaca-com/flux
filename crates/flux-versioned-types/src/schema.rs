@@ -115,6 +115,13 @@ impl<T: TelemetrySchema + Copy, const N: usize> TelemetrySchema for flux_utils::
     type FlattenedProxy = Vec<T::FlattenedProxy>;
 }
 
+impl<T: TelemetrySchema + Copy, const N: usize> TelemetrySchema
+    for flux_utils::ByteStableArrayVec<T, N>
+{
+    type Proxy = Vec<T::Proxy>;
+    type FlattenedProxy = Vec<T::FlattenedProxy>;
+}
+
 impl<const N: usize> TelemetrySchema for flux_utils::ArrayStr<N> {
     type Proxy = String;
     type FlattenedProxy = String;

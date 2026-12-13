@@ -10,7 +10,9 @@ use syn::{
 /// `repr(u8)` fieldless enums.
 ///
 /// `LAYOUT_PROOF` is `size_of::<S>() == sum of field sizes`, so padded types
-/// do not build. `#[byte_stable(crate = "::path")]` overrides the trait path;
+/// do not build. A struct with a field that can hold uninitialized bytes has
+/// no byte view either, and writes its bytes field by field.
+/// `#[byte_stable(crate = "::path")]` overrides the trait path;
 /// the default is the caller's `byte-stable` dependency, then
 /// `::flux::byte_stable`.
 ///
@@ -191,14 +193,35 @@ fn derive_struct(
         ::core::assert!(#size == #sum);
     });
     let eager = input.generics.params.is_empty().then(|| quote!(const _: () = #proof;));
+    let writes = members.iter().map(|(member, ty)| {
+        quote!(
+            <#ty as #root::ByteStable>::write_bytes(
+                &self.#member,
+                &mut out[::core::mem::offset_of!(Self, #member)
+                    ..::core::mem::offset_of!(Self, #member) + ::core::mem::size_of::<#ty>()],
+            );
+        )
+    });
     Ok(quote!(
         #eager
         unsafe impl #impl_generics #root::ByteStable for #name #ty_generics #where_clause {
             const LAYOUT_PROOF: () = #proof;
+            const ALL_BYTES_INIT: bool = true #(&& <#tys as #root::ByteStable>::ALL_BYTES_INIT)*;
 
             #[inline]
             fn is_valid(bytes: &[u8]) -> bool {
                 #body
+            }
+
+            #[inline]
+            fn write_bytes(&self, out: &mut [::core::mem::MaybeUninit<u8>]) {
+                if <Self as #root::ByteStable>::ALL_BYTES_INIT {
+                    out.copy_from_slice(#root::slice_as_uninit_bytes(::core::slice::from_ref(self)));
+                    return;
+                }
+                let () = <Self as #root::ByteStable>::LAYOUT_PROOF;
+                ::core::assert_eq!(out.len(), #size);
+                #(#writes)*
             }
         }
     ))

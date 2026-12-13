@@ -4,7 +4,7 @@ use flux::{type_hash::TypeHash, type_hash_derive::type_hash_lock};
 use flux_timing::{
     Duration, IngestionTime, Instant, InternalMessage, Nanos, PublishDelta, TrackingTimestamp,
 };
-use flux_utils::ArrayStr;
+use flux_utils::{ArrayStr, ByteStableArrayVec};
 use flux_versioned_types::{
     Blob, BlobCache, BlobHeader, ByteStable, DecodeError, HasVersionedLeaves, Scratch,
     TrackingTimestampWire, TrackingTimestampWireV1, Versioned, VersionedLeaves,
@@ -47,6 +47,11 @@ versioned_struct!(Flag =>
 versioned_struct!(Big =>
     #[type_hash_lock(hash = 229356978702323145)]
     BigV1 { pub amount: u128 }
+);
+
+versioned_struct!(Listed =>
+    #[type_hash_lock(hash = 6445301151873704350)]
+    ListedV1 { pub slot: u64, pub items: ByteStableArrayVec<u64, 3> }
 );
 
 versioned_telemetry!(Persisted, persist = "some.dir.name" =>
@@ -704,6 +709,32 @@ fn foreign_leaf_fields_round_trip() {
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[0].data(), &first);
     assert_eq!(msgs[1].data(), &second);
+}
+
+#[test]
+fn list_leaf_ships_zeros_for_unused_capacity() {
+    let meta = MetaV1 { slot: 7, instance: ArrayStr::try_from("list").unwrap() };
+    let stamp = stamp(1, 1);
+    let flush = |items: ByteStableArrayVec<u64, 3>| {
+        let mut cache = BlobCache::new();
+        cache.push(&InternalMessage::new(stamp, Listed { slot: 5, items }));
+        let mut blobs: Vec<Vec<u8>> = Vec::new();
+        cache.flush(&meta, 3, |blob| blobs.push(blob.as_bytes().to_vec()));
+        blobs.remove(0)
+    };
+    let mut fresh = ByteStableArrayVec::default();
+    fresh.push(9);
+    let mut reused = ByteStableArrayVec::default();
+    reused.extend([9, u64::MAX, u64::MAX]);
+    reused.truncate(1);
+    let blob = flush(reused);
+    assert_eq!(blob, flush(fresh));
+
+    let mut a = Scratch::new();
+    let mut b = Scratch::new();
+    let (_, msgs): (Meta, Vec<InternalMessage<Listed>>) =
+        a.load(&blob).unwrap().decode(&mut b).unwrap();
+    assert_eq!(msgs[0].data(), &Listed { slot: 5, items: fresh });
 }
 
 #[test]

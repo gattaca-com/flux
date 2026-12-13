@@ -338,6 +338,95 @@ impl<T: Copy, const N: usize> FromIterator<T> for ArrayVec<T, N> {
     }
 }
 
+/// An [`ArrayVec`] that is `ByteStable`.
+///
+/// Unused capacity stays uninitialized in memory, so there is no byte view of
+/// it: `write_bytes` writes `len`, the elements, then zeros. `len` and the
+/// elements must leave no padding.
+///
+/// ```compile_fail
+/// use byte_stable::ByteStable;
+/// use flux_utils::ByteStableArrayVec;
+///
+/// ByteStableArrayVec::<u64, 4>::default().as_bytes();
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+#[repr(transparent)]
+pub struct ByteStableArrayVec<T: Copy, const N: usize>(ArrayVec<T, N>);
+
+impl<T: Copy, const N: usize> Default for ByteStableArrayVec<T, N> {
+    #[inline]
+    fn default() -> Self {
+        Self(ArrayVec::new())
+    }
+}
+
+impl<T: Copy, const N: usize> From<ArrayVec<T, N>> for ByteStableArrayVec<T, N> {
+    #[inline]
+    fn from(vec: ArrayVec<T, N>) -> Self {
+        Self(vec)
+    }
+}
+
+impl<T: Copy, const N: usize> Deref for ByteStableArrayVec<T, N> {
+    type Target = ArrayVec<T, N>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Copy, const N: usize> DerefMut for ByteStableArrayVec<T, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+// Safety: `repr(transparent)` over `ArrayVec`, which is `repr(C)`: `len`, then
+// `N` elements, with no padding by the proof. Elements past `len` may be
+// uninitialized, so `ALL_BYTES_INIT` is `false` and `write_bytes` writes zeros
+// for them. `is_valid` reads `len` and the elements before it only.
+unsafe impl<T: byte_stable::ByteStable, const N: usize> byte_stable::ByteStable
+    for ByteStableArrayVec<T, N>
+{
+    const LAYOUT_PROOF: () = {
+        let () = T::LAYOUT_PROOF;
+        assert!(T::ALL_BYTES_INIT, "ByteStableArrayVec<T, N> needs elements with a byte view");
+        assert!(
+            size_of::<Self>() == size_of::<usize>() + N * size_of::<T>(),
+            "ByteStableArrayVec<T, N> needs len and its N elements to leave no padding"
+        );
+    };
+    const ALL_BYTES_INIT: bool = false;
+
+    #[inline]
+    fn is_valid(bytes: &[u8]) -> bool {
+        let () = Self::LAYOUT_PROOF;
+        let Some((len, data)) = bytes.split_first_chunk::<{ size_of::<usize>() }>() else {
+            return false;
+        };
+        let len = usize::from_ne_bytes(*len);
+        let size = size_of::<T>();
+        len <= N &&
+            (size == 0 ||
+                data.get(..len * size)
+                    .is_some_and(|used| used.chunks_exact(size).all(T::is_valid)))
+    }
+
+    #[inline]
+    fn write_bytes(&self, out: &mut [MaybeUninit<u8>]) {
+        let () = Self::LAYOUT_PROOF;
+        assert_eq!(out.len(), size_of::<Self>());
+        let (len, data) = out.split_at_mut(size_of::<usize>());
+        byte_stable::ByteStable::write_bytes(&self.0.len, len);
+        let (used, unused) = data.split_at_mut(size_of_val(self.0.as_slice()));
+        used.copy_from_slice(byte_stable::slice_as_uninit_bytes(self.0.as_slice()));
+        unused.fill(MaybeUninit::new(0));
+    }
+}
+
 /// Bytes past `len` are zero. Byte views need `N % 8 == 0` (no trailing
 /// padding).
 #[derive(Clone, Copy)]
@@ -551,6 +640,17 @@ impl<T: TypeHash + Copy, const N: usize> TypeHash for ArrayVec<T, N> {
     const TYPE_HASH: u64 = {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         h = fnv1a64_str(h, "ArrayVec");
+        h = hash_u64(h, T::TYPE_HASH);
+        h = hash_u64(h, N as u64);
+        h = hash_layout_of::<Self>(h);
+        h
+    };
+}
+
+impl<T: TypeHash + Copy, const N: usize> TypeHash for ByteStableArrayVec<T, N> {
+    const TYPE_HASH: u64 = {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = fnv1a64_str(h, "ByteStableArrayVec");
         h = hash_u64(h, T::TYPE_HASH);
         h = hash_u64(h, N as u64);
         h = hash_layout_of::<Self>(h);

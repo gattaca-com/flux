@@ -8,7 +8,7 @@ mod thread;
 pub mod truncating_vec;
 mod vsync;
 
-pub use arrayvec::{ArrayStr, ArrayVec};
+pub use arrayvec::{ArrayStr, ArrayVec, ByteStableArrayVec};
 pub use dcache::{DCache, DCacheError, DCachePtr, DCacheRef};
 pub use namespace::{ShortTypename, short_typename};
 pub use shared_vector::SharedVector;

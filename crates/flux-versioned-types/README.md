@@ -53,8 +53,10 @@ The script adds imports and locks only for versioned types that do not already h
 Every `versioned_struct!`/`versioned_enum!` chain derives `ByteStable` and
 implements `Versioned` and `HasVersionedLeaves`. Versions must be padding-free
 `repr(C)` structs or `repr(u8)` fieldless enums of `ByteStable` fields; flux
-provides impls for ints, `bool`, arrays, `ArrayStr`, `Nanos`, and behind
-`byte-stable` features `Uuid`, `FixedBytes`/`B256`/`Address`, `Uint`/`U256`.
+provides impls for ints, `bool`, arrays, `ArrayStr`, `ByteStableArrayVec`,
+`Nanos`, and behind `byte-stable` features `Uuid`, `FixedBytes`/`B256`/`Address`,
+`Uint`/`U256`. A `ByteStableArrayVec` field ships its unused capacity as zeros;
+a plain `ArrayVec` is not `ByteStable`.
 Consumers need no direct `byte-stable` dependency. `#[wire_skip]` keeps the
 bincode codec only; `#[wire_name = ".."]` sets `Versioned::NAME`. A receiver
 must check a blob's `type_name()` with `leaves::name_is_path_component` before

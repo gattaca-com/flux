@@ -596,7 +596,11 @@ impl VisitorVersionedLeaf for Push<'_> {
             buf.publish_t_last = buf.publish_t_last.max(publish);
         }
         buf.timestamps.extend_from_slice(ByteStable::as_bytes(&timestamp));
-        buf.leaves.extend_from_slice(ByteStable::as_bytes(leaf));
+        let size = size_of::<L>();
+        buf.leaves.reserve(size);
+        leaf.write_bytes(&mut buf.leaves.spare_capacity_mut()[..size]);
+        // Safety: `write_bytes` initialized those `size` bytes.
+        unsafe { buf.leaves.set_len(buf.leaves.len() + size) };
         buf.n_messages += 1;
     }
 }

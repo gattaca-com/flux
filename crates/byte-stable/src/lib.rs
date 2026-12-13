@@ -3,25 +3,45 @@
 
 #![no_std]
 
-use core::{mem, slice};
+use core::{
+    mem::{self, MaybeUninit},
+    slice,
+};
 
 /// # Safety
 ///
-/// 1. No padding: `Self` is `repr(C)`, `repr(transparent)` or `repr(u8)` and
-///    every byte of every value is initialized.
-/// 2. `is_valid` accepts exactly the valid values. Callers pass
+/// 1. No padding: `Self` is `repr(C)`, `repr(transparent)` or `repr(u8)`.
+/// 2. Every byte of every value is initialized, unless `ALL_BYTES_INIT` is
+///    `false`.
+/// 3. `is_valid` accepts exactly the valid values. Callers pass
 ///    `size_of::<Self>()` bytes aligned to `align_of::<Self>()`.
-/// 3. No `UnsafeCell`.
+/// 4. No `UnsafeCell`.
+/// 5. `write_bytes` initializes every byte of `out` with bytes `is_valid`
+///    accepts.
 pub unsafe trait ByteStable: Copy + 'static {
     /// Asserts point 1. Evaluated by every byte view, so a padded type does not
     /// build.
     const LAYOUT_PROOF: ();
+
+    /// `false` when a value can hold uninitialized bytes, such as unused
+    /// capacity, or has a field that can. Such a type has no byte view:
+    /// `as_bytes` and [`slice_as_bytes`] do not build for it, and it must
+    /// override `write_bytes`.
+    const ALL_BYTES_INIT: bool = true;
 
     fn is_valid(bytes: &[u8]) -> bool;
 
     #[inline]
     fn as_bytes(&self) -> &[u8] {
         slice_as_bytes(slice::from_ref(self))
+    }
+
+    /// Writes the value's wire bytes. Panics unless `out` is
+    /// `size_of::<Self>()` long.
+    #[inline]
+    fn write_bytes(&self, out: &mut [MaybeUninit<u8>]) {
+        const { assert!(Self::ALL_BYTES_INIT, "override write_bytes when ALL_BYTES_INIT is false") };
+        out.copy_from_slice(slice_as_uninit_bytes(slice::from_ref(self)));
     }
 }
 
@@ -60,8 +80,21 @@ pub fn cast_slice<T: ByteStable>(bytes: &[u8]) -> Result<&[T], CastError> {
 #[inline]
 pub fn slice_as_bytes<T: ByteStable>(values: &[T]) -> &[u8] {
     let () = T::LAYOUT_PROOF;
-    // Safety: point 1 (no padding, so no inter-element gaps) and point 3.
+    const { assert!(T::ALL_BYTES_INIT, "no byte view of a type that can hold uninitialized bytes") };
+    // Safety: points 1 and 2 (no padding, so no inter-element gaps, and every
+    // byte initialized) and point 4.
     unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), mem::size_of_val(values)) }
+}
+
+/// The bytes of `values`, whether or not `T` initializes them all.
+#[inline]
+pub fn slice_as_uninit_bytes<T: ByteStable>(values: &[T]) -> &[MaybeUninit<u8>] {
+    let () = T::LAYOUT_PROOF;
+    // Safety: `MaybeUninit<u8>` accepts any byte, initialized or not, and
+    // point 4.
+    unsafe {
+        slice::from_raw_parts(values.as_ptr().cast::<MaybeUninit<u8>>(), mem::size_of_val(values))
+    }
 }
 
 /// Only `u64`: every byte pattern is a valid `u64`, so arbitrary writes are
@@ -109,6 +142,7 @@ unsafe impl ByteStable for bool {
 // Safety: no padding beyond `T`'s own, validity is elementwise.
 unsafe impl<T: ByteStable, const N: usize> ByteStable for [T; N] {
     const LAYOUT_PROOF: () = T::LAYOUT_PROOF;
+    const ALL_BYTES_INIT: bool = T::ALL_BYTES_INIT;
 
     #[inline]
     fn is_valid(bytes: &[u8]) -> bool {
