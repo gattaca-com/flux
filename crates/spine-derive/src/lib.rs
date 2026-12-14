@@ -21,6 +21,7 @@ struct FromSpineArgs {
     per_producer_consumer_timers: bool,
     /// `Some(true)` session, `Some(false)` live, `None` unset.
     session_start: Option<bool>,
+    on_lap: Option<Path>,
 }
 
 impl Parse for FromSpineArg {
@@ -82,6 +83,7 @@ impl Parse for FromSpineArgs {
         let app_name: FromSpineArg = input.parse()?;
         let mut per_producer_consumer_timers = false;
         let mut session_start = None;
+        let mut on_lap = None;
 
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -114,6 +116,12 @@ impl Parse for FromSpineArgs {
                 continue;
             }
 
+            if ident == "on_lap" {
+                input.parse::<Token![=]>()?;
+                on_lap = Some(input.parse()?);
+                continue;
+            }
+
             if ident == "start" {
                 input.parse::<Token![=]>()?;
                 let value: LitStr = input.parse()?;
@@ -132,11 +140,11 @@ impl Parse for FromSpineArgs {
 
             return Err(syn::Error::new_spanned(
                 ident,
-                "expected `per_producer_consumer_timers`, `consumer_timers = \"...\"` or `start = \"...\"`",
+                "expected `per_producer_consumer_timers`, `consumer_timers = \"...\"`, `start = \"...\"` or `on_lap = path`",
             ));
         }
 
-        Ok(Self { app_name, per_producer_consumer_timers, session_start })
+        Ok(Self { app_name, per_producer_consumer_timers, session_start, on_lap })
     }
 }
 
@@ -216,6 +224,9 @@ fn get_queue_config(
 ///   split by producer tile, consumer tile, and message type.
 /// - `#[from_spine("app", start = "session")]`: every queue is
 ///   `start("session")` unless marked `start("live")`.
+/// - `#[from_spine("app", on_lap = report)]`: calls `report(queue_field_name)`
+///   with a `&'static str` on automatic broadcast or collaborative recovery.
+///   Dcache reads already return `DCacheRead::SpedPast` to the caller.
 ///
 /// Queue attributes (`#[queue(..)]` on `SpineQueue<T>` fields):
 /// - `size(..)`: queue capacity (default `2usize.pow(15)`).
@@ -240,6 +251,7 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
     let app_name_tokens = args.app_name.as_tokens();
     let per_producer_consumer_timers = args.per_producer_consumer_timers;
     let spine_session_start = args.session_start;
+    let on_lap = args.on_lap;
     // ─── 1. parse the annotated struct ────────────────────────────────────
     let input: ItemStruct = parse_macro_input!(item);
     let struct_ident = &input.ident;
@@ -280,15 +292,22 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
             let (is_gather, _size_expr_opt, _is_spmc, mtu_expr, gather_with_args, session_start) =
                 get_queue_config(&field.attrs, spine_session_start);
             let attach_consumer = |attach: proc_macro2::TokenStream| {
-                let start = match session_start {
-                    Some(true) => quote! { ::flux::communication::queue::StartPosition::Session },
-                    Some(false) => quote! { ::flux::communication::queue::StartPosition::Live },
-                    None => return quote! { #field_ident : #attach },
-                };
+                let callback = on_lap.as_ref().filter(|_| mtu_expr.is_none());
+                if session_start.is_none() && callback.is_none() {
+                    return quote! { #field_ident : #attach };
+                }
+                let start = session_start.map(|session| {
+                    let position = if session { quote! { Session } } else { quote! { Live } };
+                    quote! { c.inner.set_start(::flux::communication::queue::StartPosition::#position); }
+                });
+                let register = callback.map(|path| {
+                    quote! { c.inner.set_on_lap(|| #path(stringify!(#field_ident))); }
+                });
                 quote! {
                     #field_ident : {
                         let mut c = #attach;
-                        c.inner.set_start(#start);
+                        #start
+                        #register
                         c
                     }
                 }
