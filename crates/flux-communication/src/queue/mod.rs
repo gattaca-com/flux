@@ -1150,6 +1150,7 @@ pub struct Consumer<T: 'static + Copy> {
     bare: ConsumerBare<T>,
     message: T,
     should_log: bool,
+    on_lap: Option<fn()>,
 }
 
 impl<T: 'static + Copy> Consumer<T> {
@@ -1159,6 +1160,7 @@ impl<T: 'static + Copy> Consumer<T> {
             bare,
             message: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             should_log: true,
+            on_lap: None,
         }
     }
 
@@ -1187,7 +1189,16 @@ impl<T: 'static + Copy> Consumer<T> {
         self.bare.set_start(start);
     }
 
-    /// Maybe consume one message in a queue with error recovery and logging,
+    /// Replaces the default diagnostic when `consume` or
+    /// `consume_collaborative` encounters [`ReadError::SpedPast`]. The
+    /// callback runs once before each recovery, even with logging disabled.
+    /// Reads that return the error to the caller leave reporting and
+    /// recovery to the caller.
+    pub fn set_on_lap(&mut self, on_lap: fn()) {
+        self.on_lap = Some(on_lap);
+    }
+
+    /// Maybe consume one message in a queue with error recovery,
     /// and return whether one was read
     #[inline]
     pub fn consume<F>(&mut self, mut f: F) -> bool
@@ -1201,7 +1212,7 @@ impl<T: 'static + Copy> Consumer<T> {
                     return true;
                 }
                 Err(ReadError::SpedPast) => {
-                    self.log_and_recover();
+                    self.recover_broadcast();
                 }
                 Err(ReadError::Empty) => return false,
             }
@@ -1223,8 +1234,10 @@ impl<T: 'static + Copy> Consumer<T> {
     }
 
     #[inline(never)]
-    fn log_and_recover(&mut self) {
-        if self.should_log {
+    fn recover_broadcast(&mut self) {
+        if let Some(on_lap) = self.on_lap {
+            on_lap();
+        } else if self.should_log {
             safe_panic!(
                 "Consumer<{}> got sped past. Lost {} messages",
                 std::any::type_name::<T>(),
@@ -1254,7 +1267,9 @@ impl<T: 'static + Copy> Consumer<T> {
             }
             Err(ReadError::Empty) => false,
             Err(ReadError::SpedPast) => {
-                if self.should_log {
+                if let Some(on_lap) = self.on_lap {
+                    on_lap();
+                } else if self.should_log {
                     safe_panic!(
                         "Consumer<{}> collaborative got sped past.",
                         std::any::type_name::<T>()
