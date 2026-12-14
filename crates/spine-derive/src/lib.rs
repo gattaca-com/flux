@@ -226,7 +226,8 @@ fn get_queue_config(
 ///   `start("session")` unless marked `start("live")`.
 /// - `#[from_spine("app", on_lap = report)]`: calls `report(queue_field_name)`
 ///   with a `&'static str` on automatic broadcast or collaborative recovery.
-///   Dcache reads already return `DCacheRead::SpedPast` to the caller.
+///   `gather_into` also reports laps on dcache queues. Explicit dcache reads
+///   return `DCacheRead::SpedPast` to the caller without invoking the callback.
 ///
 /// Queue attributes (`#[queue(..)]` on `SpineQueue<T>` fields):
 /// - `size(..)`: queue capacity (default `2usize.pow(15)`).
@@ -267,7 +268,7 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut as_ref_impls = Vec::<proc_macro2::TokenStream>::new();
     let mut as_mut_impls = Vec::<proc_macro2::TokenStream>::new();
     let mut spine_as_ref_impls = Vec::<proc_macro2::TokenStream>::new();
-    let mut gather_fields = Vec::<(Type, bool)>::new();
+    let mut gather_fields = Vec::new();
     let mut message_types = Vec::<proc_macro2::TokenStream>::new();
     let mut ffi_check_items = Vec::<proc_macro2::TokenStream>::new();
 
@@ -319,7 +320,7 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
                     .into();
             }
             if is_gather {
-                gather_fields.push((inner_ty.clone(), mtu_expr.is_some()));
+                gather_fields.push((field_ident, inner_ty, mtu_expr.is_some()));
             }
 
             if mtu_expr.is_some() {
@@ -475,15 +476,17 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let mut gather_passes = Vec::<proc_macro2::TokenStream>::new();
-    for (inner_ty, is_dcache) in &gather_fields {
+    for (field_ident, inner_ty, is_dcache) in gather_fields {
         let inner_ty_span = inner_ty.span();
-        if *is_dcache {
+        if is_dcache {
+            let report_lap =
+                on_lap.as_ref().map(|path| quote! { #path(stringify!(#field_ident)); });
             gather_passes.push(quote_spanned! { inner_ty_span =>
                 adapter.consume_with_dcache_internal_message(
                     |_: &::flux::timing::InternalMessage<#inner_ty>, _payload: &[u8]| {},
                     |r, _| match r {
                         ::flux::spine::DCacheRead::Ok((m, ())) | ::flux::spine::DCacheRead::NoRef(m) | ::flux::spine::DCacheRead::Lost(m) => cache.push(&m),
-                        ::flux::spine::DCacheRead::SpedPast => {}
+                        ::flux::spine::DCacheRead::SpedPast => { #report_lap }
                     },
                 );
             });
@@ -495,7 +498,7 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
             });
         }
     }
-    let gather_impl = if gather_fields.is_empty() {
+    let gather_impl = if gather_passes.is_empty() {
         None
     } else {
         Some(quote! {
