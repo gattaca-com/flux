@@ -53,18 +53,19 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
-/// The shared unverified config, over the same ring provider the transport
+/// The shared unverified config, over the same aws-lc-rs provider the transport
 /// uses.
 pub(crate) fn unverified() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::ring::default_provider());
+            let provider: Arc<CryptoProvider> =
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let verifier = Arc::new(AnyCertificate(provider.signature_verification_algorithms));
             Arc::new(
                 ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
-                    .expect("ring supports standard TLS")
+                    .expect("aws-lc-rs supports standard TLS")
                     .dangerous()
                     .with_custom_certificate_verifier(verifier)
                     .with_no_client_auth(),

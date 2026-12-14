@@ -1201,6 +1201,7 @@ fn udp_slow_receivers_repair_a_rare_loss_in_time() {
 
 fn broadcast_bursts(drop_every: usize, poll_every: usize, max_lag: u32) {
     const PEERS: usize = 5;
+    const STALL_TIMEOUT: Duration = Duration::from_secs(10);
     const N: u32 = 60_000;
     let server_addr = free_addr();
     let relays: Vec<LossyRelay> =
@@ -1233,13 +1234,19 @@ fn broadcast_bursts(drop_every: usize, poll_every: usize, max_lag: u32) {
     let mut received = vec![0u32; PEERS];
     let mut next = 0usize;
     let mut burst = 1usize;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut slowest = 0;
+    let mut deadline = Instant::now() + STALL_TIMEOUT;
     let mut drops = 0;
     let mut iteration = 0usize;
     while received.iter().any(|&r| r < N) {
         iteration += 1;
+        let min_received = *received.iter().min().unwrap();
+        if slowest < min_received {
+            slowest = min_received;
+            deadline = Instant::now() + STALL_TIMEOUT;
+        }
         assert!(Instant::now() < deadline, "delivery stalled: received={received:?} sent={next}");
-        let lag = next as u32 - *received.iter().min().unwrap();
+        let lag = next as u32 - min_received;
         if next < N as usize && lag < max_lag {
             let end = (next + burst).min(N as usize);
             server.broadcast_many_with(next..end, |b, i| {

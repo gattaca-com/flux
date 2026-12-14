@@ -33,7 +33,7 @@ license = "Apache-2.0 AND MIT"
 publish = false
 repository = "https://github.com/gattaca-com/flux"
 rust-version = "1.91.0"
-version = "0.13.4"
+version = "0.14.0"
 
 
 [workspace.dependencies]
@@ -97,7 +97,7 @@ rand = "0.9.0"
 ratatui = "0.29.0"
 rcgen = "0.14"
 rustc-hash = "2"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { features = ["derive"], version = "1.0" }
 serde_json = "1.0.135"
 sha1 = "0.10"
@@ -112,7 +112,7 @@ thiserror = "1.0.58"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 toml = "1"
 tokio-stream = { version = "0.1", features = ["sync"] }
-tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "tls-ring", "transport"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "tls-aws-lc", "transport"] }
 tinyvec = "1.10.0"
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }

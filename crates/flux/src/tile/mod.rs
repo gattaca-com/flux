@@ -1,14 +1,17 @@
 pub mod metrics;
+mod stack;
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::{os::fd::RawFd, time::Instant};
 
-use flux_timing::{Duration, IngestionTime};
-use flux_utils::{ShortTypename, ThreadNiceness, get_tid, short_typename, thread_boot, vsync};
+use flux_timing::Duration;
+use flux_utils::{ShortTypename, ThreadNiceness, get_tid, short_typename, thread_boot};
 use tracing::{Level, info, span};
 
+pub use crate::tile::stack::{TileStack, attach_stack, stack_runner};
 use crate::{
     spine::{FluxSpine, ScopedSpine, SpineAdapter},
-    tile::metrics::TileMetrics,
+    tile::stack::{AttachedTile, Runnable},
 };
 
 pub type TileID = u16;
@@ -74,8 +77,9 @@ impl TileConfig {
         self
     }
 
-    /// Parked tiles wake only on spine producer signals; never for tiles that
-    /// poll sockets or disk.
+    /// Parks the tile when a loop does no work. It wakes on a spine producer
+    /// signal and, on Linux, on what it reports in [`Tile::wait_sources`].
+    /// Elsewhere a tile that reports any fd or deadline does not park.
     pub fn with_park(mut self) -> Self {
         self.park = true;
         self
@@ -103,6 +107,14 @@ pub trait Tile<S: FluxSpine>: Send + Sized {
         true
     }
 
+    /// Asked before each idle wait of a parked tile. A tile that waits on
+    /// sockets, disk or timers pushes their fds and returns its earliest
+    /// deadline, instead of blocking in `loop_body`. Work the wait depends
+    /// on, such as queued submissions, must be flushed here.
+    fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
+        None
+    }
+
     /// User teardown after `scoped_stop_flag` is flipped on.
     fn teardown(self, _adapter: &mut SpineAdapter<S>) {}
 
@@ -123,7 +135,15 @@ where
     let name = tile.name();
     let stack_size = config.stack_size;
     let run = tile_runner(tile, spine, config);
+    spawn(name, stack_size, run, spine);
+}
 
+fn spawn<'a, S>(
+    name: TileName,
+    stack_size: Option<usize>,
+    run: impl FnOnce() + Send + 'a,
+    spine: &ScopedSpine<'a, '_, S>,
+) {
     let mut builder = std::thread::Builder::new().name(name.as_str().to_owned());
     if let Some(bytes) = stack_size {
         builder = builder.stack_size(bytes);
@@ -137,7 +157,7 @@ where
 /// process wants rather than leaving that thread parked in
 /// [`start`](crate::spine::FluxSpine). [`attach_tile`] spawns it instead.
 pub fn tile_runner<'a, S, T>(
-    mut tile: T,
+    tile: T,
     spine: &mut ScopedSpine<'a, '_, S>,
     config: TileConfig,
 ) -> impl FnOnce() + Send + use<'a, S, T>
@@ -146,69 +166,78 @@ where
     T: Tile<S> + 'a,
 {
     let stop_flag = spine.stop_flag.clone();
-    let mut adapter =
-        SpineAdapter::connect_tile_with_stop_flag(&tile, spine.spine, stop_flag.clone());
-    tile.on_attach(&mut adapter);
-    let mut metrics = if config.metrics {
-        Some(TileMetrics::new(spine.spine.base_dir(), S::app_name(), tile.name()))
-    } else {
-        None
+    let name = tile.name();
+    let tile = AttachedTile::connect(tile, spine, config.metrics, config.min_loop_duration);
+    move || run(name, tile, &config, &stop_flag)
+}
+
+fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_flag: &AtomicUsize) {
+    let _span = span!(Level::INFO, "", tile = %name).entered();
+    thread_boot(&config.cores, config.thread_niceness);
+    // The default 50 us slack makes every timed wait end ~50 us late.
+    // SAFETY: no pointer arguments.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0)
     };
 
-    move || {
-        let _span = span!(Level::INFO, "", tile = %tile.name()).entered();
-        thread_boot(&config.cores, config.thread_niceness);
+    #[cfg(all(feature = "park", target_os = "linux"))]
+    let mut waiter = None;
 
-        while !tile.try_init(&mut adapter) {
-            if stop_flag.load(Ordering::Relaxed) != 0 {
-                tile.teardown(&mut adapter);
-                info!("Tile exited before initialisation. teardown complete");
-                return;
-            }
-            std::hint::spin_loop();
+    while !runnable.try_init() {
+        if stop_flag.load(Ordering::Relaxed) != 0 {
+            runnable.teardown();
+            info!("Tile exited before initialisation. teardown complete");
+            return;
         }
-        info!(tid = get_tid(), "Tile init complete");
-
-        #[cfg(feature = "park")]
-        let mut expected = crate::park::SIGNAL.read_counter();
-
-        loop {
-            let ingestion_t = IngestionTime::now();
-
-            if let Some(m) = &mut metrics {
-                m.begin(ingestion_t);
-            }
-
-            vsync(config.min_loop_duration, || {
-                adapter.begin_loop(ingestion_t);
-                tile.loop_body(&mut adapter);
-            });
-
-            let worked = adapter.did_work();
-            if let Some(m) = &mut metrics {
-                m.end(worked);
-            }
-
-            if stop_flag.load(Ordering::Relaxed) != 0 {
-                break;
-            }
-
-            #[cfg(feature = "park")]
-            {
-                if config.park && !worked && !adapter.waker_registered() {
-                    crate::park::SIGNAL.park(expected);
-                }
-                expected = crate::park::SIGNAL.read_counter();
-            }
-        }
-
-        tile.teardown(&mut adapter);
-
-        #[cfg(feature = "park")]
-        crate::park::SIGNAL.signal();
-
-        info!("Tile teardown complete");
+        std::hint::spin_loop();
     }
+    info!(tid = get_tid(), "Tile init complete");
+
+    #[cfg(feature = "park")]
+    let mut expected = crate::park::SIGNAL.read_counter();
+    #[cfg(feature = "park")]
+    let mut fds = Vec::new();
+
+    loop {
+        let worked = runnable.turn();
+
+        if stop_flag.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+
+        #[cfg(feature = "park")]
+        {
+            if config.park && !worked && runnable.can_park() {
+                fds.clear();
+                let deadline = runnable.wait_sources(&mut fds);
+                if fds.is_empty() && deadline.is_none() {
+                    crate::park::SIGNAL.park(expected);
+                } else {
+                    // Without eventfds only a tile with nothing else to
+                    // wait on can park.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let timeout =
+                            deadline.map(|at| at.saturating_duration_since(Instant::now()));
+                        waiter
+                            .get_or_insert_with(|| crate::park::SIGNAL.add_waiter())
+                            .wait(expected, &fds, timeout);
+                    }
+                }
+            }
+            expected = crate::park::SIGNAL.read_counter();
+        }
+        #[cfg(not(feature = "park"))]
+        let _ = worked;
+    }
+
+    runnable.teardown();
+
+    #[cfg(feature = "park")]
+    crate::park::SIGNAL.signal();
+
+    info!("Tile teardown complete");
 }
 
 #[derive(Clone, Copy, Debug)]
