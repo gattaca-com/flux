@@ -687,6 +687,54 @@ fn incomplete_requests_close_the_connection_at_the_deadline() {
 }
 
 #[test]
+fn idle_connections_get_goaway_and_close() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let timeout = flux_timing::Duration::from_millis(50);
+    harness.server.set_idle_timeout(timeout);
+    let path = "/test.Echo/Unary";
+    let mut finished = harness.connect(65535);
+    finished.transport.send(&request(1, path, "application/grpc", Some(b"hi")));
+    finished.run(&mut harness, echo, ended(1));
+    let mut waiting = harness.connect(65535);
+    waiting.transport.send(&headers(1, path, "application/grpc", false));
+    let mut streaming = harness.connect(65535);
+    streaming.transport.send(&request(1, "/test.Feed/Subscribe", "application/grpc", Some(b"")));
+    streaming.run(&mut harness, |_, _| Response::Stream, |got| !got.is_empty());
+
+    for client in [&mut finished, &mut waiting] {
+        client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
+        assert!(client.got.iter().any(|(_, got)| *got == Got::GoAway));
+    }
+    let end = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < end {
+        harness.server.poll(&mut harness.net, |_, _| unreachable!());
+    }
+    streaming.transport.send(&request(3, path, "application/grpc", Some(b"hi")));
+    streaming.run(&mut harness, echo, ended(3));
+    assert_eq!(streaming.stream(3).last().unwrap().field("grpc-status"), Some("0"));
+}
+
+#[test]
+fn idle_goaway_drains_an_accepted_request() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    harness.server.set_idle_timeout(flux_timing::Duration::from_millis(200));
+    let mut client = harness.connect(65535);
+    client.transport.send(&headers(1, "/test.Echo/Unary", "application/grpc", false));
+    let message = framed(b"hi");
+    let mut data = Vec::new();
+    frame(&mut data, kind::DATA, 0, 1, &message[..6]);
+    client.transport.send(&data);
+    client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::GoAway)));
+
+    data.clear();
+    frame(&mut data, kind::DATA, flags::END_STREAM, 1, &message[6..]);
+    client.transport.send(&data);
+    client.run(&mut harness, echo, ended(1));
+    assert_eq!(client.stream(1).last().unwrap().field("grpc-status"), Some("0"));
+    client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
+}
+
+#[test]
 fn closed_connections_return_calls_to_the_shared_pool() {
     let mut harness = Harness::new(GrpcConfig { pooled_calls: 4, ..GrpcConfig::default() });
     let mut client = harness.connect(65535);
