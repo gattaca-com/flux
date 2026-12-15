@@ -261,6 +261,7 @@ pub struct TcpGroupConfig {
     pub max_backlog_bytes: Option<usize>,
     /// Largest accepted or emitted frame payload. For [`Framing::Raw`], this
     /// caps a single send and bounds each received read chunk.
+    /// [`NetworkCore::set_max_recv_frame_size`] accepts less.
     pub max_frame_size: usize,
     /// Wire encoding used by this group.
     pub framing: Framing,
@@ -855,6 +856,17 @@ impl NetworkCore {
     pub fn set_max_read_bytes_per_poll(&mut self, group: Group, max_read_bytes: usize) {
         let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
         tcp.max_read_bytes_per_poll = max_read_bytes.max(1);
+    }
+
+    /// Lowers the largest frame payload a TCP group accepts to `max`, clamped
+    /// to `1..=max_frame_size`; frames it sends stay capped by
+    /// `max_frame_size`. A framed peer is disconnected when it sends a header
+    /// naming a longer payload, before that frame is delivered or its length
+    /// sizes a buffer. A raw group reads at most `max` at a time. Panics for a
+    /// UDP group.
+    pub fn set_max_recv_frame_size(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.max_recv_frame_size = max.clamp(1, tcp.config.max_frame_size);
     }
 
     /// Caps concurrent accepted connections across a TCP group's listeners,

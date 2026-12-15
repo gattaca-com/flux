@@ -408,6 +408,40 @@ fn oversized_frame_disconnects_the_peer() {
 }
 
 #[test]
+fn receive_limit_leaves_sends_at_max_frame_size() {
+    let addr = unused_addr();
+    let mut network = Network::default();
+    let server_group = network.add_group(TcpGroupConfig { name: "server", ..Default::default() });
+    network.set_max_recv_frame_size(server_group, 32);
+    let client_group = network.add_group(TcpGroupConfig { name: "client", ..Default::default() });
+    network.listen(server_group, addr).unwrap();
+    let client_token = network.connect(client_group, addr);
+    let server_token = wait_for_accept(&mut network, server_group);
+
+    assert!(network.send_with(server_token, |buf| buf.extend_from_slice(&[7; 64])));
+    let messages = collect_messages(&mut network, 1);
+    assert_eq!(messages, [(client_token, vec![7; 64])]);
+
+    assert!(network.send_with(client_token, |buf| buf.extend_from_slice(&[7; 33])));
+    let mut disconnected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !disconnected {
+        network.poll_with(|event| match event {
+            NetworkEvent::Disconnected { group, token, .. } if group == server_group => {
+                assert_eq!(token, server_token);
+                disconnected = true;
+            }
+            NetworkEvent::Message { group, .. } if group == server_group => {
+                panic!("frame over the receive limit was delivered")
+            }
+            _ => {}
+        });
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(disconnected);
+}
+
+#[test]
 fn hard_backlog_limit_disconnects_the_peer() {
     let addr = unused_addr();
     let mut network = Network::default();
