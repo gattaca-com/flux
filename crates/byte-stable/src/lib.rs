@@ -3,21 +3,72 @@
 
 #![no_std]
 
-use core::{mem, slice};
+use core::{
+    mem::{self, MaybeUninit},
+    slice,
+};
 
 /// # Safety
 ///
-/// 1. No padding: `Self` is `repr(C)`, `repr(transparent)` or `repr(u8)` and
-///    every byte of every value is initialized.
-/// 2. `is_valid` accepts exactly the valid values. Callers pass
+/// 1. No struct padding: `Self` is `repr(C)`, `repr(transparent)` or `repr(u8)`
+///    and `size_of::<Self>()` equals the sum of its fields' sizes.
+/// 2. If `ALL_BYTES_INIT` is `true`, every byte of every value is initialized.
+///    If `false`, `write_bytes` must be overridden to initialize every byte of
+///    `dst` without reading uninitialized bytes.
+/// 3. `is_valid` accepts exactly the valid values. Callers pass
 ///    `size_of::<Self>()` bytes aligned to `align_of::<Self>()`.
-/// 3. No `UnsafeCell`.
+/// 4. No `UnsafeCell`.
 pub unsafe trait ByteStable: Copy + 'static {
-    /// Asserts point 1. Evaluated by every byte view, so a padded type does not
-    /// build.
+    /// Asserts point 1. Evaluated by every byte view and cast, so a padded
+    /// type does not build.
     const LAYOUT_PROOF: ();
 
+    /// Whether every byte of every value is initialized. `false` for types
+    /// with uninitialized slack (such as `ArrayVec`), which must serialize via
+    /// [`write_bytes`](Self::write_bytes) or
+    /// [`copy_to_bytes`](Self::copy_to_bytes) rather than
+    /// [`as_bytes`](Self::as_bytes) / [`slice_as_bytes`].
+    const ALL_BYTES_INIT: bool = true;
+
     fn is_valid(bytes: &[u8]) -> bool;
+
+    /// Writes `size_of::<Self>()` initialized wire bytes into `dst`.
+    ///
+    /// Panics if `dst.len() != size_of::<Self>()`.
+    #[inline]
+    fn write_bytes(&self, dst: &mut [MaybeUninit<u8>]) {
+        let () = Self::LAYOUT_PROOF;
+        const {
+            assert!(
+                Self::ALL_BYTES_INIT,
+                "ByteStable types with ALL_BYTES_INIT = false must override write_bytes"
+            );
+        }
+        assert_eq!(dst.len(), mem::size_of::<Self>());
+        // Safety: `LAYOUT_PROOF` + `ALL_BYTES_INIT` + lengths match.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                core::ptr::from_ref(self).cast::<MaybeUninit<u8>>(),
+                dst.as_mut_ptr(),
+                mem::size_of::<Self>(),
+            );
+        }
+    }
+
+    /// Copies `size_of::<Self>()` wire bytes into `dst`.
+    ///
+    /// Works for all `ByteStable` types, including those with
+    /// `ALL_BYTES_INIT == false`. Panics if `dst.len() != size_of::<Self>()`.
+    #[inline]
+    fn copy_to_bytes(&self, dst: &mut [u8]) {
+        assert_eq!(dst.len(), mem::size_of::<Self>());
+        // Safety: `MaybeUninit<u8>` has the same layout as `u8`, and
+        // `write_bytes` only writes initialized bytes.
+        let uninit = unsafe {
+            slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<u8>>(), dst.len())
+        };
+        self.write_bytes(uninit);
+    }
 
     #[inline]
     fn as_bytes(&self) -> &[u8] {
@@ -40,6 +91,7 @@ impl core::fmt::Display for CastError {
 }
 
 pub fn cast_slice<T: ByteStable>(bytes: &[u8]) -> Result<&[T], CastError> {
+    let () = T::LAYOUT_PROOF;
     let size = mem::size_of::<T>();
     if size == 0 {
         return Err(CastError::ZeroSized);
@@ -60,7 +112,13 @@ pub fn cast_slice<T: ByteStable>(bytes: &[u8]) -> Result<&[T], CastError> {
 #[inline]
 pub fn slice_as_bytes<T: ByteStable>(values: &[T]) -> &[u8] {
     let () = T::LAYOUT_PROOF;
-    // Safety: point 1 (no padding, so no inter-element gaps) and point 3.
+    const {
+        assert!(
+            T::ALL_BYTES_INIT,
+            "slice_as_bytes requires ALL_BYTES_INIT; use write_bytes or copy_to_bytes"
+        );
+    }
+    // Safety: point 1 (no padding), point 2 (`ALL_BYTES_INIT`), and point 4.
     unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), mem::size_of_val(values)) }
 }
 
@@ -106,14 +164,39 @@ unsafe impl ByteStable for bool {
     }
 }
 
-// Safety: no padding beyond `T`'s own, validity is elementwise.
+// Safety: no padding beyond `T`'s own, validity and initialization are
+// elementwise.
 unsafe impl<T: ByteStable, const N: usize> ByteStable for [T; N] {
     const LAYOUT_PROOF: () = T::LAYOUT_PROOF;
+    const ALL_BYTES_INIT: bool = T::ALL_BYTES_INIT;
 
     #[inline]
     fn is_valid(bytes: &[u8]) -> bool {
         let size = mem::size_of::<T>();
         size == 0 || bytes.chunks_exact(size).all(T::is_valid)
+    }
+
+    #[inline]
+    fn write_bytes(&self, dst: &mut [MaybeUninit<u8>]) {
+        let () = Self::LAYOUT_PROOF;
+        assert_eq!(dst.len(), mem::size_of::<Self>());
+        if Self::ALL_BYTES_INIT {
+            // Safety: `LAYOUT_PROOF` + `ALL_BYTES_INIT` + lengths match.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    core::ptr::from_ref(self).cast::<MaybeUninit<u8>>(),
+                    dst.as_mut_ptr(),
+                    mem::size_of::<Self>(),
+                );
+            }
+        } else {
+            let size = mem::size_of::<T>();
+            if size != 0 {
+                for (elem, chunk) in self.iter().zip(dst.chunks_exact_mut(size)) {
+                    elem.write_bytes(chunk);
+                }
+            }
+        }
     }
 }
 
