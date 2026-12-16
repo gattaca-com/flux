@@ -733,3 +733,98 @@ fn u128_leaf_roundtrips_with_pad() {
         assert_eq!(got.data(), want.data());
     }
 }
+
+#[test]
+fn flush_step_matches_full_flush_across_chunk_boundaries() {
+    // 16-aligned u128 leaf (exercises AlignPad), ordinary leaf, and zero-sized
+    // leaf.
+    let big_msgs: Vec<_> = (0..11u16)
+        .map(|i| {
+            InternalMessage::new(stamp(i, u64::from(i)), Big {
+                amount: u128::from(i) << 64 | u128::from(i),
+            })
+        })
+        .collect();
+    let leaf_msgs: Vec<_> = (0..25u16)
+        .map(|i| {
+            InternalMessage::new(stamp(i, u64::from(i)), Leaf {
+                slot: u64::from(i) * 7,
+                extra: u32::from(i),
+                flags: u32::from(i) + 3,
+            })
+        })
+        .collect();
+    let marker_msgs: Vec<_> = (0..5u16)
+        .map(|i| InternalMessage::new(stamp(i, u64::from(i)), Stored::M(Marker {})))
+        .collect();
+
+    let mut cache = BlobCache::new();
+    for m in &big_msgs {
+        cache.push(m);
+    }
+    for m in &leaf_msgs {
+        cache.push(m);
+    }
+    for m in &marker_msgs {
+        cache.push(m);
+    }
+
+    let meta = MetaV1 { slot: 55, instance: ArrayStr::try_from("step").unwrap() };
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    let mut steps = 0usize;
+    // Tiny budget forces multiple steps per segment, including across AlignPad.
+    while cache.flush_step(&meta, 0, 17, |blob| {
+        assert_eq!(blob.as_bytes().as_ptr() as usize % 8, 0);
+        assert_eq!(blob.as_bytes().len() % 8, 0);
+        blobs.push(blob.as_bytes().to_vec());
+    }) {
+        steps += 1;
+    }
+    assert!(steps > blobs.len(), "expected multi-step streaming flush");
+    assert_eq!(blobs.len(), 3);
+    assert!(cache.is_empty());
+
+    let mut a = Scratch::new();
+    let mut b = Scratch::new();
+    let mut saw_big = false;
+    let mut saw_leaf = false;
+    let mut saw_marker = false;
+    for bytes in &blobs {
+        let blob = a.load(bytes).unwrap();
+        if blob.is::<Big>() {
+            let (m, got): (Meta, Vec<InternalMessage<Big>>) = blob.decode(&mut b).unwrap();
+            assert_eq!(m.slot, 55);
+            assert_eq!(got.len(), big_msgs.len());
+            for (g, w) in got.iter().zip(&big_msgs) {
+                assert_eq!(g.data(), w.data());
+            }
+            saw_big = true;
+        } else if blob.is::<Leaf>() {
+            let (_, got): (Meta, Vec<InternalMessage<Leaf>>) = blob.decode(&mut b).unwrap();
+            assert_eq!(got.len(), leaf_msgs.len());
+            for (g, w) in got.iter().zip(&leaf_msgs) {
+                assert_eq!(g.data(), w.data());
+            }
+            saw_leaf = true;
+        } else if blob.is::<Marker>() {
+            let (_, got): (Meta, Vec<InternalMessage<Marker>>) = blob.decode(&mut b).unwrap();
+            assert_eq!(got.len(), marker_msgs.len());
+            saw_marker = true;
+        }
+    }
+    assert!(saw_big && saw_leaf && saw_marker);
+
+    // Mixing flush_step with flush_next finishes the in-progress blob cleanly.
+    for m in &big_msgs {
+        cache.push(m);
+    }
+    let mut emitted = Vec::new();
+    assert!(cache.flush_step(&meta, 3, 16, |blob| emitted.push(blob.as_bytes().to_vec())));
+    assert!(emitted.is_empty(), "first tiny step should not finish the blob");
+    assert!(cache.flush_next(&meta, 3, |blob| emitted.push(blob.as_bytes().to_vec())));
+    assert_eq!(emitted.len(), 1);
+    assert!(!cache.flush_next(&meta, 3, |_| unreachable!()));
+    let blob = a.load(&emitted[0]).unwrap();
+    let (_, got): (Meta, Vec<InternalMessage<Big>>) = blob.decode(&mut b).unwrap();
+    assert_eq!(got.len(), big_msgs.len());
+}
