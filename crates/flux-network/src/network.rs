@@ -900,6 +900,32 @@ impl NetworkCore {
             GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => None,
         }
     }
+
+    fn tcp_group_of(&self, token: Token) -> io::Result<&TcpManager> {
+        let Some(group) = self.route(token) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown token"));
+        };
+        match &self.groups[group.0] {
+            GroupState::Tcp(tcp) => Ok(tcp),
+            GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "not a TCP group"))
+            }
+        }
+    }
+
+    /// Sets `TCP_CONGESTION` (e.g. `"bbr"` or `"cubic"`) on `token`'s TCP
+    /// socket. Linux-only; returns `Unsupported` on other platforms. Callers on
+    /// latency-sensitive loops should only pass algorithms already loaded in
+    /// the kernel, as Linux may invoke `request_module` otherwise.
+    pub fn set_tcp_congestion(&self, token: Token, algo: &str) -> io::Result<()> {
+        self.tcp_group_of(token)?.set_tcp_congestion(token, algo)
+    }
+
+    /// Reads `TCP_CONGESTION` from `token`'s TCP socket. Linux-only; returns
+    /// `Unsupported` on other platforms.
+    pub fn tcp_congestion(&self, token: Token) -> io::Result<String> {
+        self.tcp_group_of(token)?.tcp_congestion(token)
+    }
     #[must_use]
     pub fn connect(&mut self, group: Group, addr: SocketAddr) -> Token {
         match &mut self.groups[group.0] {

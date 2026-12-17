@@ -133,6 +133,65 @@ pub(crate) fn set_keepalive(_socket: &impl AsRawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Linux's `TCP_CA_NAME_MAX` (16 bytes including the trailing NUL).
+#[cfg(target_os = "linux")]
+const TCP_CA_NAME_MAX: usize = 16;
+
+#[cfg(target_os = "linux")]
+fn set_socket_tcp_congestion(socket: &impl AsRawFd, algo: &str) -> io::Result<()> {
+    if algo.is_empty() || algo.len() >= TCP_CA_NAME_MAX || algo.bytes().any(|b| b == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TCP congestion control name",
+        ));
+    }
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            algo.as_ptr().cast::<libc::c_void>(),
+            algo.len() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_socket_tcp_congestion(_socket: &impl AsRawFd, _algo: &str) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "TCP_CONGESTION is only supported on Linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn get_socket_tcp_congestion(socket: &impl AsRawFd) -> io::Result<String> {
+    let mut buf = [0u8; TCP_CA_NAME_MAX];
+    let mut len = buf.len() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slice = &buf[..usize::min(len as usize, buf.len())];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8(slice[..end].to_vec())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn get_socket_tcp_congestion(_socket: &impl AsRawFd) -> io::Result<String> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "TCP_CONGESTION is only supported on Linux"))
+}
+
 struct Listener {
     token: Token,
     socket: TcpListener,
@@ -567,6 +626,27 @@ impl TcpManager {
             ConnectionState::Connected(stream) => Some(stream.send_queue.len()),
             _ => None,
         }
+    }
+
+    fn socket_of(&self, token: Token) -> io::Result<&mio::net::TcpStream> {
+        let index = self
+            .index_of(token)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown TCP connection"))?;
+        match &self.connections[index].state {
+            ConnectionState::Connected(stream) => Ok(&stream.socket),
+            ConnectionState::Connecting(socket) => Ok(socket),
+            ConnectionState::Disconnected => {
+                Err(io::Error::new(io::ErrorKind::NotConnected, "TCP connection is disconnected"))
+            }
+        }
+    }
+
+    pub(crate) fn set_tcp_congestion(&self, token: Token, algo: &str) -> io::Result<()> {
+        set_socket_tcp_congestion(self.socket_of(token)?, algo)
+    }
+
+    pub(crate) fn tcp_congestion(&self, token: Token) -> io::Result<String> {
+        get_socket_tcp_congestion(self.socket_of(token)?)
     }
 
     pub(crate) fn connect(
