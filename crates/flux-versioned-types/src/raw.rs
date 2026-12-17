@@ -15,6 +15,7 @@ use std::{collections::HashMap, mem::MaybeUninit};
 use byte_stable::ByteStable;
 use flux_timing::{IngestionTime, InternalMessage, Nanos};
 use flux_utils::{ArrayStr, TruncatingVec};
+use zstd::zstd_safe::{self, CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
 
 use crate::{
     blob::TrackingTimestampWire,
@@ -102,6 +103,9 @@ pub struct Scratch {
     /// Initialized through the longest fill since the last settle.
     words: TruncatingVec<u128>,
     len: usize,
+    /// Peak reserved word count since the last settle, when uninitialized
+    /// scratch space was reserved past `words.len()`.
+    peak_words: usize,
     /// Each fill starts afresh, so the buffer shrinks back after a burst.
     truncating: bool,
     decompressor: Option<zstd::bulk::Decompressor<'static>>,
@@ -122,7 +126,8 @@ impl Scratch {
     /// once a burst has passed, shrinks back to the median of recent periods'
     /// as [`TruncatingVec`] does.
     pub fn settle(&mut self) {
-        self.words.clear();
+        let peak = self.words.len().max(std::mem::take(&mut self.peak_words));
+        self.words.clear_recording(peak);
         self.len = 0;
     }
 
@@ -196,6 +201,51 @@ impl Scratch {
         self.resize(bytes.len());
         self.as_mut_bytes().copy_from_slice(bytes);
         Blob::from_bytes(self.as_bytes())
+    }
+
+    /// Passes an `OutBuffer` over at least `min_spare` uninitialized bytes
+    /// starting at `written` into `f`, returning `(bytes_written, f_result)`.
+    fn write_zstd<R>(
+        &mut self,
+        written: usize,
+        min_spare: usize,
+        f: impl FnOnce(&mut OutBuffer<'_, Uninit<'_>>) -> R,
+    ) -> (usize, R) {
+        let need_words = (written + min_spare).div_ceil(LEAF_ALIGN_MAX);
+        self.peak_words = self.peak_words.max(need_words);
+        let longest = self.words.len();
+        self.words.reserve(need_words.saturating_sub(longest));
+        let cap_bytes = self.words.capacity() * LEAF_ALIGN_MAX;
+        // SAFETY: `written <= longest * LEAF_ALIGN_MAX <= cap_bytes`, and
+        // `u128` has no padding.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.words.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                cap_bytes,
+            )
+        };
+        let mut uninit = Uninit { bytes: &mut bytes[written..], filled: 0 };
+        let mut out = OutBuffer::around(&mut uninit);
+        let res = f(&mut out);
+        let filled = uninit.filled;
+        let end = written + filled;
+        let end_words = end.div_ceil(LEAF_ALIGN_MAX);
+        if end_words > longest {
+            bytes[end..end_words * LEAF_ALIGN_MAX].fill(MaybeUninit::new(0));
+            // SAFETY: bytes below `written` were already initialized, zstd
+            // wrote `written..end`, and `end..end_words * LEAF_ALIGN_MAX` was
+            // just zeroed.
+            unsafe { self.words.set_len(end_words) };
+        }
+        (filled, res)
+    }
+
+    fn finish_blob(&mut self, header: &BlobHeader, written: usize) {
+        let padded = written.next_multiple_of(ALIGN);
+        let bytes = byte_stable::u128s_as_bytes_mut(&mut self.words);
+        bytes[..size_of::<BlobHeader>()].copy_from_slice(ByteStable::as_bytes(header));
+        bytes[written..padded].fill(0);
+        self.len = padded;
     }
 }
 
@@ -460,14 +510,27 @@ fn ref_timestamps(bytes: &[u8], n: usize) -> Result<&[TrackingTimestampWire], De
     Ok(stamps)
 }
 
+const ZERO_PAD: [u8; LEAF_ALIGN_MAX] = [0; LEAF_ALIGN_MAX];
+
+struct ActiveFlush {
+    name: &'static str,
+    meta_len: u32,
+    comp_off: usize,
+    meta_type_hash: u64,
+    leaf_off: usize,
+    decompressed_len: usize,
+    pos: usize,
+    comp_written: usize,
+}
+
 struct TypedBuffer {
     type_hash: u64,
     align: u32,
     n_messages: u32,
     publish_t_first: Nanos,
     publish_t_last: Nanos,
-    timestamps: Vec<u8>,
-    leaves: Vec<u8>,
+    timestamps: TruncatingVec<u8>,
+    leaves: TruncatingVec<u8>,
 }
 
 /// Buffers messages per leaf type; [`flush`](Self::flush) emits one [`Blob`]
@@ -476,6 +539,8 @@ struct TypedBuffer {
 pub struct BlobCache {
     buffers: HashMap<&'static str, TypedBuffer>,
     build: Scratch,
+    cctx: Option<CCtx<'static>>,
+    active: Option<ActiveFlush>,
 }
 
 impl BlobCache {
@@ -484,6 +549,7 @@ impl BlobCache {
     }
 
     pub fn push<T: HasVersionedLeaves>(&mut self, msg: &InternalMessage<T>) {
+        assert!(self.active.is_none(), "cannot push to BlobCache while a flush is in progress");
         let mut push = Push {
             cache: &mut *self,
             timestamp: TrackingTimestampWire::from(msg.tracking_timestamp()),
@@ -524,46 +590,127 @@ impl BlobCache {
         zstd_level: i32,
         sink: impl FnOnce(&Blob),
     ) -> bool {
-        let Some((name, buf)) = self
-            .buffers
-            .iter_mut()
-            .filter(|(_, buf)| buf.n_messages > 0)
-            .min_by_key(|(name, _)| **name)
-        else {
-            return false;
+        self.flush_step(user_meta, zstd_level, usize::MAX, sink)
+    }
+
+    /// Advances compression of the first non-empty type by up to `budget_bytes`
+    /// of uncompressed input, invoking `sink` when that type's blob completes
+    /// and emptying it. Returns `false`, without calling `sink`, once every
+    /// type is empty. The `&Blob` is valid only inside `sink`.
+    ///
+    /// A caller that starts a blob with `flush_step` must finish it (via
+    /// further `flush_step`, [`flush_next`](Self::flush_next), or
+    /// [`flush`](Self::flush) calls) before calling [`push`](Self::push).
+    pub fn flush_step<U: Versioned>(
+        &mut self,
+        user_meta: &U,
+        zstd_level: i32,
+        budget_bytes: usize,
+        sink: impl FnOnce(&Blob),
+    ) -> bool {
+        let active = if let Some(active) = &mut self.active {
+            active
+        } else {
+            let Some((&name, buf)) = self
+                .buffers
+                .iter()
+                .filter(|(_, buf)| buf.n_messages > 0)
+                .min_by_key(|(name, _)| **name)
+            else {
+                return false;
+            };
+            let meta_bytes = ByteStable::as_bytes(user_meta);
+            let comp_off = size_of::<BlobHeader>() + meta_bytes.len().next_multiple_of(ALIGN);
+            let leaf_off = buf.timestamps.len().next_multiple_of(buf.align as usize);
+            let decompressed_len = leaf_off + buf.leaves.len();
+            self.build.resize(comp_off);
+            let tail = &mut self.build.as_mut_bytes()[size_of::<BlobHeader>()..comp_off];
+            tail[..meta_bytes.len()].copy_from_slice(meta_bytes);
+            tail[meta_bytes.len()..].fill(0);
+
+            let cctx = self.cctx.get_or_insert_with(CCtx::default);
+            cctx.reset(ResetDirective::SessionAndParameters).expect("zstd cctx reset failed");
+            cctx.set_parameter(CParameter::CompressionLevel(zstd_level))
+                .expect("zstd compression level failed");
+            cctx.set_pledged_src_size(Some(decompressed_len as u64))
+                .expect("zstd pledged src size failed");
+
+            self.active.insert(ActiveFlush {
+                name,
+                meta_len: meta_bytes.len() as u32,
+                comp_off,
+                meta_type_hash: U::TYPE_HASH,
+                leaf_off,
+                decompressed_len,
+                pos: 0,
+                comp_written: 0,
+            })
         };
-        let meta_bytes = ByteStable::as_bytes(user_meta);
-        let meta_pad = meta_bytes.len().next_multiple_of(ALIGN);
-        let leaf_off = buf.timestamps.len().next_multiple_of(buf.align as usize);
-        let mut plain = Vec::with_capacity(leaf_off + buf.leaves.len());
-        plain.extend_from_slice(&buf.timestamps);
-        plain.resize(leaf_off, 0);
-        plain.extend_from_slice(&buf.leaves);
-        let comp = zstd::bulk::compress(&plain, zstd_level).expect("zstd bulk compression failed");
-        let comp_pad = comp.len().next_multiple_of(ALIGN);
+
+        let buf = self.buffers.get_mut(active.name).expect("active flush buffer exists");
+        let cctx = self.cctx.as_mut().expect("active flush cctx initialized");
+        let out_chunk = CCtx::out_size().min(zstd_safe::compress_bound(active.decompressed_len));
+        let mut remaining = budget_bytes.max(1);
+        let ts_len = buf.timestamps.len();
+
+        while remaining > 0 && active.pos < active.decompressed_len {
+            let slice = if active.pos < ts_len {
+                &buf.timestamps[active.pos..]
+            } else if active.pos < active.leaf_off {
+                &ZERO_PAD[active.pos - ts_len..active.leaf_off - ts_len]
+            } else {
+                &buf.leaves[active.pos - active.leaf_off..]
+            };
+            let take = slice.len().min(remaining);
+            let mut inp = InBuffer::around(&slice[..take]);
+            while inp.pos < inp.src.len() {
+                let written = active.comp_off + active.comp_written;
+                let (n, res) = self
+                    .build
+                    .write_zstd(written, out_chunk, |out| cctx.compress_stream(out, &mut inp));
+                res.expect("zstd stream compression failed");
+                active.comp_written += n;
+            }
+            active.pos += take;
+            remaining -= take;
+        }
+        if active.pos < active.decompressed_len {
+            return true;
+        }
+
+        loop {
+            let written = active.comp_off + active.comp_written;
+            let (n, left) = self.build.write_zstd(written, out_chunk, |out| cctx.end_stream(out));
+            active.comp_written += n;
+            if left.expect("zstd stream end failed") == 0 {
+                break;
+            }
+        }
+
+        let active = self.active.take().expect("active flush present");
         let header = BlobHeader {
             magic: MAGIC,
             version: FORMAT_VERSION,
-            metadata_len: meta_bytes.len() as u32,
+            metadata_len: active.meta_len,
             n_messages: buf.n_messages,
             leaf_align: buf.align,
             type_hash: buf.type_hash,
-            metadata_type_hash: U::TYPE_HASH,
-            compressed_len: comp.len() as u64,
-            decompressed_len: plain.len() as u64,
+            metadata_type_hash: active.meta_type_hash,
+            compressed_len: active.comp_written as u64,
+            decompressed_len: active.decompressed_len as u64,
             publish_t_first: buf.publish_t_first,
             publish_t_last: buf.publish_t_last,
-            type_name: ArrayStr::from_str_truncate(name),
+            type_name: ArrayStr::from_str_truncate(active.name),
         };
         buf.timestamps.clear();
         buf.leaves.clear();
         buf.n_messages = 0;
-        self.build.resize(size_of::<BlobHeader>() + meta_pad + comp_pad);
-        let (head, tail) = self.build.as_mut_bytes().split_at_mut(size_of::<BlobHeader>());
-        head.copy_from_slice(ByteStable::as_bytes(&header));
-        tail[..meta_bytes.len()].copy_from_slice(meta_bytes);
-        tail[meta_pad..meta_pad + comp.len()].copy_from_slice(&comp);
+
+        self.build.finish_blob(&header, active.comp_off + active.comp_written);
         sink(Blob::from_bytes(self.build.as_bytes()).expect("freshly built blob is valid"));
+        if self.is_empty() {
+            self.build.settle();
+        }
         true
     }
 }
@@ -583,8 +730,8 @@ impl VisitorVersionedLeaf for Push<'_> {
             n_messages: 0,
             publish_t_first: Nanos(0),
             publish_t_last: Nanos(0),
-            timestamps: Vec::new(),
-            leaves: Vec::new(),
+            timestamps: TruncatingVec::default(),
+            leaves: TruncatingVec::default(),
         });
         // Min/max: one leaf type can arrive from several queues.
         let publish = timestamp.publish_t_real;
@@ -595,8 +742,8 @@ impl VisitorVersionedLeaf for Push<'_> {
             buf.publish_t_first = buf.publish_t_first.min(publish);
             buf.publish_t_last = buf.publish_t_last.max(publish);
         }
-        buf.timestamps.extend_from_slice(ByteStable::as_bytes(&timestamp));
-        buf.leaves.extend_from_slice(ByteStable::as_bytes(leaf));
+        buf.timestamps.extend(ByteStable::as_bytes(&timestamp));
+        buf.leaves.extend(ByteStable::as_bytes(leaf));
         buf.n_messages += 1;
     }
 }
