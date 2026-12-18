@@ -374,3 +374,399 @@ fn collaborative_group_starts_at_session_start_or_live() {
     live.try_consume(&mut msg).unwrap();
     assert_eq!(msg, 4);
 }
+
+#[test]
+fn collaborative_lazy_hol_non_blocking() {
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Init-time HOL: worker A initializes but never consumes; worker B must
+    //    consume every produced message including slot 0.
+    let q: Queue<usize> = Queue::new(32, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    let _stalled = Consumer::new_collaborative_lazy_test(q, "hol_init").without_log();
+    let mut active = Consumer::new_collaborative_lazy_test(q, "hol_init").without_log();
+
+    for i in 0..10 {
+        p.produce(&i);
+    }
+    let mut got = Vec::new();
+    while active.consume_collaborative_lazy(|x| got.push(*x)) {}
+    assert_eq!(got, (0..10).collect::<Vec<_>>());
+
+    // 2. Post-pop HOL (`try_consume_with_epoch_collaborative_lazy`, the dcache
+    //    path): worker A pops item 0 and stalls on a slow job; worker B must drain
+    //    items 1..10 without waiting for worker A.
+    let q: Queue<usize> = Queue::new(32, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    let mut worker_a = Consumer::new_collaborative_lazy_test(q, "hol_epoch").without_log();
+    let mut worker_b = Consumer::new_collaborative_lazy_test(q, "hol_epoch").without_log();
+
+    p.produce(&0);
+    let (&first, _, _) = worker_a.try_consume_with_epoch_collaborative_lazy().unwrap();
+    assert_eq!(first, 0);
+
+    for i in 1..10 {
+        p.produce(&i);
+    }
+    let mut got_b = Vec::new();
+    while let Ok((&val, _, _)) = worker_b.try_consume_with_epoch_collaborative_lazy() {
+        got_b.push(val);
+    }
+    assert_eq!(got_b, (1..10).collect::<Vec<_>>());
+
+    // 3. Callback HOL (`consume_collaborative_lazy`): worker A blocks inside its
+    //    callback on item 0 while worker B processes items 1..10.
+    let q: Queue<usize> = Queue::new(32, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(AtomicBool::new(false));
+    p.produce(&0);
+
+    let entered_a = Arc::clone(&entered);
+    let release_a = Arc::clone(&release);
+    let handle_a = std::thread::spawn(move || {
+        let mut c = Consumer::new_collaborative_lazy_test(q, "hol_cb").without_log();
+        let mut seen = usize::MAX;
+        assert!(c.consume_collaborative_lazy(|x| {
+            seen = *x;
+            entered_a.wait();
+            while !release_a.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+        }));
+        seen
+    });
+
+    entered.wait();
+    for i in 1..10 {
+        p.produce(&i);
+    }
+    let mut worker_b = Consumer::new_collaborative_lazy_test(q, "hol_cb").without_log();
+    let mut callback_items = Vec::new();
+    while worker_b.consume_collaborative_lazy(|x| callback_items.push(*x)) {}
+    assert_eq!(callback_items, (1..10).collect::<Vec<_>>());
+
+    release.store(true, Ordering::Release);
+    assert_eq!(handle_a.join().unwrap(), 0);
+
+    // 4. Stalled-after-Empty: worker A polls an empty queue and stops polling;
+    //    worker B must still consume messages produced afterward.
+    let q: Queue<usize> = Queue::new(16, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    let mut stalled_after_empty =
+        Consumer::new_collaborative_lazy_test(q, "hol_empty").without_log();
+    let mut peer = Consumer::new_collaborative_lazy_test(q, "hol_empty").without_log();
+    assert_eq!(
+        stalled_after_empty.try_consume_with_epoch_collaborative_lazy(),
+        Err(ReadError::Empty)
+    );
+    for i in 0..5 {
+        p.produce(&i);
+    }
+    let mut peer_got = Vec::new();
+    while peer.consume_collaborative_lazy(|x| peer_got.push(*x)) {}
+    assert_eq!(peer_got, [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn collaborative_lazy_after_broadcast_init_reads_next_slot() {
+    let q: Queue<usize> = Queue::new(8, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    let mut c = Consumer::new(q, "mixed_bc_collab").without_log();
+
+    // First poll initializes the consumer as broadcast (cursor is one ahead).
+    assert_eq!(c.try_consume_with_epoch(), Err(ReadError::Empty));
+    p.produce(&21);
+
+    // Subsequent lazy collaborative poll must preserve the broadcast cursor
+    // convention and read slot 0 instead of skipping it.
+    let (&val, _, _) = c.try_consume_with_epoch_collaborative_lazy().unwrap();
+    assert_eq!(val, 21);
+    assert_eq!(c.try_consume_with_epoch_collaborative_lazy(), Err(ReadError::Empty));
+}
+
+#[test]
+fn collaborative_lazy_max_writable_msgs_matches_drained_capacity() {
+    for cap in [1usize, 4] {
+        let q: Queue<usize> = Queue::new(cap, QueueType::SPMC);
+        let mut p = Producer::from(q);
+        let mut c = Consumer::new_collaborative_lazy_test(q, "writable_collab").without_log();
+
+        assert_eq!(p.max_writable_msgs_without_speeding_past(), cap);
+        for i in 0..cap {
+            p.produce(&i);
+            assert_eq!(p.max_writable_msgs_without_speeding_past(), cap - (i + 1));
+        }
+        let mut drained = Vec::new();
+        while c.consume_collaborative_lazy(|x| drained.push(*x)) {}
+        assert_eq!(drained, (0..cap).collect::<Vec<_>>());
+        assert_eq!(p.max_writable_msgs_without_speeding_past(), cap);
+    }
+}
+
+#[test]
+fn collaborative_lazy_start_position_and_fast_forward() {
+    let q: Queue<u64> = Queue::new(16, QueueType::MPMC);
+    let mut p = Producer::from(q);
+    p.produce(&1);
+    q.mark_session_start();
+    p.produce(&2);
+
+    let mut first = Consumer::new(q, "lazy_session_group").without_log();
+    first.set_start(StartPosition::Session);
+    let mut got = 0;
+    assert!(first.consume_collaborative_lazy(|x| got = *x));
+    assert_eq!(got, 2);
+
+    p.produce(&3);
+    let mut later = Consumer::new(q, "lazy_session_group").without_log();
+    later.set_start(StartPosition::Live);
+    assert!(later.consume_collaborative_lazy(|x| got = *x));
+    assert_eq!(got, 3);
+
+    let mut live = Consumer::new(q, "lazy_live_group").without_log();
+    live.set_start(StartPosition::Live);
+    assert!(!live.consume_collaborative_lazy(|x| got = *x));
+    p.produce(&4);
+    assert!(live.consume_collaborative_lazy(|x| got = *x));
+    assert_eq!(got, 4);
+
+    // Fast-forward before attaching lazy consumers must skip backlog and mark
+    // the group lazy once they attach.
+    let q_ff: Queue<usize> = Queue::new(16, QueueType::SPMC);
+    let mut p_ff = Producer::from(q_ff);
+    for i in 0..10 {
+        p_ff.produce(&i);
+    }
+    q_ff.fast_forward_collaborative_group("lazy_ff");
+    let mut c_ff = Consumer::new(q_ff, "lazy_ff").without_log();
+    assert!(!c_ff.consume_collaborative_lazy(|_| {}));
+    assert_eq!(p_ff.max_writable_msgs_without_speeding_past(), 16);
+    p_ff.produce(&99);
+    let mut v = 0;
+    assert!(c_ff.consume_collaborative_lazy(|x| v = *x));
+    assert_eq!(v, 99);
+}
+
+#[test]
+fn collaborative_lazy_mpmc_out_of_order_writes() {
+    let q: Queue<usize> = Queue::new(16, QueueType::MPMC);
+    let inner: &InnerQueue<usize> = &q;
+    let mut c1 = Consumer::new_collaborative_lazy_test(q, "mpmc_ooo").without_log();
+    let mut c2 = Consumer::new_collaborative_lazy_test(q, "mpmc_ooo").without_log();
+
+    // Reserve slots 0, 1, 2 out of order: write 1 and 2 while 0 is in flight.
+    inner.header.count.fetch_add(3, Ordering::AcqRel);
+    inner.load(1).write(&101);
+    inner.load(2).write(&102);
+
+    let mut received = Vec::new();
+    assert!(!c1.consume_collaborative_lazy(|x| received.push(*x)));
+    assert!(!c2.consume_collaborative_lazy(|x| received.push(*x)));
+    assert!(received.is_empty(), "must not skip unwritten slot 0");
+
+    // Complete slot 0 write; all three messages become visible in order.
+    inner.load(0).write(&100);
+    while c1.consume_collaborative_lazy(|x| received.push(*x)) ||
+        c2.consume_collaborative_lazy(|x| received.push(*x))
+    {}
+    assert_eq!(received, [100, 101, 102]);
+}
+
+#[test]
+fn collaborative_lazy_concurrent_sped_past_recovery() {
+    const CAP: usize = 8;
+    const WORKERS: usize = 8;
+    const INITIAL: usize = 100;
+    const AFTER: usize = CAP;
+
+    // 1. Idempotent `recover_collaborative_lazy_after_error` after `SpedPast`.
+    let q: Queue<usize> = Queue::new(4, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    let mut c = Consumer::new_collaborative_lazy_test(q, "sped_epoch").without_log();
+    for i in 0..7 {
+        p.produce(&i);
+    }
+    assert_eq!(c.try_consume_with_epoch_collaborative_lazy(), Err(ReadError::SpedPast));
+    c.recover_collaborative_lazy_after_error();
+    let mut got = Vec::new();
+    while let Ok((&v, _, _)) = c.try_consume_with_epoch_collaborative_lazy() {
+        got.push(v);
+    }
+    assert_eq!(got, [3, 4, 5, 6]);
+
+    // 2. Concurrent multi-worker SpedPast: 8 workers hit overrun simultaneously.
+    //    Cursor must advance once via fetch_max without multi-worker overshoot,
+    //    delivering every surviving in-ring slot (92..100) and all later slots.
+    let q: Queue<usize> = Queue::new(CAP, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    // Initialize every worker before producing so all start at cursor 0.
+    let mut workers = Vec::with_capacity(WORKERS);
+    for _ in 0..WORKERS {
+        workers.push(Consumer::new_collaborative_lazy_test(q, "sped_concurrent").without_log());
+    }
+
+    for i in 0..INITIAL {
+        p.produce(&i);
+    }
+
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let handles: Vec<_> = workers
+        .into_iter()
+        .map(|mut w| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut vals = Vec::new();
+                barrier.wait();
+                // Loop until queue is drained past the initial burst.
+                for _ in 0..64 {
+                    w.consume_collaborative_lazy(|x| vals.push(*x));
+                }
+                vals
+            })
+        })
+        .collect();
+
+    let mut recovered: Vec<usize> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    recovered.sort_unstable();
+    assert_eq!(
+        recovered,
+        ((INITIAL - CAP)..INITIAL).collect::<Vec<_>>(),
+        "must deliver every surviving slot without overshoot or duplicates"
+    );
+
+    // Subsequent messages must be delivered immediately without gaps.
+    let mut c_after = Consumer::new_collaborative_lazy_test(q, "sped_concurrent").without_log();
+    for i in INITIAL..(INITIAL + AFTER) {
+        p.produce(&i);
+    }
+    let mut post = Vec::new();
+    while c_after.consume_collaborative_lazy(|x| post.push(*x)) {}
+    assert_eq!(post, (INITIAL..(INITIAL + AFTER)).collect::<Vec<_>>());
+}
+
+#[test]
+fn collaborative_lazy_many_threads_exact_delivery() {
+    use std::sync::atomic::AtomicUsize;
+
+    const PRODUCERS: usize = 4;
+    const CONSUMERS: usize = 8;
+    const PER_PRODUCER: usize = 20_000;
+    const TOTAL: usize = PRODUCERS * PER_PRODUCER;
+
+    let q: Queue<usize> = Queue::new(TOTAL.next_power_of_two(), QueueType::MPMC);
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..TOTAL).map(|_| AtomicUsize::new(0)).collect());
+    let barrier = Arc::new(Barrier::new(PRODUCERS + CONSUMERS));
+
+    let consumer_handles: Vec<_> = (0..CONSUMERS)
+        .map(|_| {
+            let mut c = Consumer::new_collaborative_lazy_test(q, "many_threads_mpmc");
+            let consumed = Arc::clone(&consumed);
+            let seen = Arc::clone(&seen);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                while consumed.load(Ordering::Acquire) < TOTAL {
+                    match c.try_consume_with_epoch_collaborative_lazy() {
+                        Ok((&id, _, _)) => {
+                            let prev = seen[id].fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(prev, 0, "duplicate delivery of message {id}");
+                            consumed.fetch_add(1, Ordering::Release);
+                        }
+                        Err(ReadError::Empty) => std::hint::spin_loop(),
+                        Err(ReadError::SpedPast) => panic!("unexpected SpedPast on full-size ring"),
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let producer_handles: Vec<_> = (0..PRODUCERS)
+        .map(|pid| {
+            let mut p = Producer::from(q);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let base = pid * PER_PRODUCER;
+                for i in 0..PER_PRODUCER {
+                    let id = base + i;
+                    p.produce(&id);
+                }
+            })
+        })
+        .collect();
+
+    for h in producer_handles {
+        h.join().unwrap();
+    }
+    for h in consumer_handles {
+        h.join().unwrap();
+    }
+
+    assert_eq!(consumed.load(Ordering::Acquire), TOTAL);
+    for (id, count) in seen.iter().enumerate() {
+        assert_eq!(count.load(Ordering::Relaxed), 1, "message {id} not delivered exactly once");
+    }
+}
+
+#[test]
+fn collaborative_lazy_multi_lap_wrap_around() {
+    use std::sync::atomic::AtomicUsize;
+
+    const CONSUMERS: usize = 8;
+    const LAP_CAP: usize = 64;
+    const BATCH: usize = LAP_CAP / 2;
+    const BATCHES: usize = 1000;
+    const LAP_TOTAL: usize = BATCH * BATCHES;
+
+    let q_lap: Queue<usize> = Queue::new(LAP_CAP, QueueType::SPMC);
+    let lap_consumed = Arc::new(AtomicUsize::new(0));
+    let lap_seen: Arc<Vec<AtomicUsize>> =
+        Arc::new((0..LAP_TOTAL).map(|_| AtomicUsize::new(0)).collect());
+    let lap_barrier = Arc::new(Barrier::new(CONSUMERS + 1));
+
+    let lap_consumers: Vec<_> = (0..CONSUMERS)
+        .map(|_| {
+            let mut c = Consumer::new_collaborative_lazy_test(q_lap, "many_threads_laps");
+            let lap_consumed = Arc::clone(&lap_consumed);
+            let lap_seen = Arc::clone(&lap_seen);
+            let lap_barrier = Arc::clone(&lap_barrier);
+            std::thread::spawn(move || {
+                lap_barrier.wait();
+                while lap_consumed.load(Ordering::Acquire) < LAP_TOTAL {
+                    match c.try_consume_with_epoch_collaborative_lazy() {
+                        Ok((&id, _, _)) => {
+                            let prev = lap_seen[id].fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(prev, 0, "duplicate delivery of lap message {id}");
+                            lap_consumed.fetch_add(1, Ordering::Release);
+                        }
+                        Err(ReadError::Empty) => std::hint::spin_loop(),
+                        Err(ReadError::SpedPast) => panic!("unexpected SpedPast in batched laps"),
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let mut p_lap = Producer::from(q_lap);
+    lap_barrier.wait();
+    for b in 0..BATCHES {
+        let start = b * BATCH;
+        for id in start..(start + BATCH) {
+            p_lap.produce(&id);
+        }
+        let target = start + BATCH;
+        while lap_consumed.load(Ordering::Acquire) < target {
+            std::hint::spin_loop();
+        }
+    }
+
+    for h in lap_consumers {
+        h.join().unwrap();
+    }
+    assert_eq!(lap_consumed.load(Ordering::Acquire), LAP_TOTAL);
+    for (id, count) in lap_seen.iter().enumerate() {
+        assert_eq!(count.load(Ordering::Relaxed), 1, "lap message {id} not delivered exactly once");
+    }
+}
