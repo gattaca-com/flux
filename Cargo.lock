@@ -1860,6 +1860,7 @@ dependencies = [
  "flux-network",
  "hmac",
  "rand 0.9.5",
+ "rcgen",
  "serde",
  "sha2",
  "tracing",
