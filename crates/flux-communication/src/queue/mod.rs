@@ -107,6 +107,10 @@ pub const GROUP_LABEL_LEN: usize = 64;
 #[repr(C, align(64))]
 pub struct AlignedCursor {
     pub cursor: AtomicUsize,
+    // 0 for broadcast and eager collaborative cursors (which sit 1 ahead of
+    // the oldest unread slot); 1 for lazy collaborative cursors (which point
+    // directly at the next unclaimed slot).
+    is_lazy: AtomicU8,
 }
 
 // Older layouts keep a group label length (<= 64) at the magic's offset, so
@@ -302,7 +306,7 @@ impl QueueHeader {
     }
 
     pub fn find_or_insert_group(&mut self, key: &str) -> *const AtomicUsize {
-        self.find_or_insert_group_at(key, |_| 0).0
+        self.find_or_insert_group_at(key, false, |_| 0).0
     }
 
     /// The cursor for `key`, and its start if this call took the slot. A slot
@@ -312,6 +316,7 @@ impl QueueHeader {
     fn find_or_insert_group_at(
         &mut self,
         key: &str,
+        lazy: bool,
         initial: impl FnOnce(usize) -> usize,
     ) -> (*const AtomicUsize, Option<usize>) {
         let key = ArrayStr::<GROUP_LABEL_LEN>::from_str_truncate(key);
@@ -321,6 +326,9 @@ impl QueueHeader {
         // 1. Exact match — reuse the existing slot
         for i in 0..MAX_GROUPS {
             if self.group_labels[i] == key {
+                if lazy {
+                    self.group_cursors[i].is_lazy.store(1, Ordering::Relaxed);
+                }
                 self.release_group_lock();
                 return (&raw const self.group_cursors[i].cursor, None);
             }
@@ -331,6 +339,7 @@ impl QueueHeader {
                 self.group_labels[i] = key;
                 let start = initial(self.count.load(Ordering::Relaxed));
                 self.group_cursors[i].cursor.store(start, Ordering::Relaxed);
+                self.group_cursors[i].is_lazy.store(u8::from(lazy), Ordering::Relaxed);
                 self.release_group_lock();
                 return (&raw const self.group_cursors[i].cursor, Some(start));
             }
@@ -341,6 +350,7 @@ impl QueueHeader {
                 self.group_labels[i] = key;
                 let start = initial(self.count.load(Ordering::Relaxed));
                 self.group_cursors[i].cursor.store(start, Ordering::Relaxed);
+                self.group_cursors[i].is_lazy.store(u8::from(lazy), Ordering::Relaxed);
                 self.release_group_lock();
                 return (&raw const self.group_cursors[i].cursor, Some(start));
             }
@@ -393,8 +403,14 @@ impl QueueHeader {
             if !label.is_empty() &&
                 pid_from_label(self.group_labels[i].as_str()).is_none_or(is_pid_alive)
             {
-                min_cursor = min_cursor
-                    .min(self.group_cursors[i].cursor.load(Ordering::Relaxed).saturating_sub(1));
+                let slot = &self.group_cursors[i];
+                let cursor = slot.cursor.load(Ordering::Relaxed);
+                let unread_from = if slot.is_lazy.load(Ordering::Relaxed) != 0 {
+                    cursor
+                } else {
+                    cursor.saturating_sub(1)
+                };
+                min_cursor = min_cursor.min(unread_from);
             }
         }
         self.len().saturating_sub(self.count.load(Ordering::Relaxed).saturating_sub(min_cursor))
@@ -654,15 +670,16 @@ impl<T: Copy> Queue<T> {
     }
 
     fn group_cursor(&self, key: &str) -> *const AtomicUsize {
-        self.group_cursor_at(key, |_| 0).0
+        self.group_cursor_at(key, false, |_| 0).0
     }
 
     fn group_cursor_at(
         &self,
         key: &str,
+        lazy: bool,
         initial: impl FnOnce(usize) -> usize,
     ) -> (*const AtomicUsize, Option<usize>) {
-        unsafe { &mut *self.inner.cast_mut() }.header.find_or_insert_group_at(key, initial)
+        unsafe { &mut *self.inner.cast_mut() }.header.find_or_insert_group_at(key, lazy, initial)
     }
 
     /// Record the current count as this mapping's session start, for
@@ -689,11 +706,10 @@ impl<T: Copy> Queue<T> {
     /// recycled, so replaying the ring would only surface stale references.
     ///
     /// MUST be called before any consumer in the group has begun consuming.
-    /// Calling it after some members have already claimed slots can race
-    /// with concurrent `acquire_next_slot` calls and silently lose any
-    /// messages the producer wrote in the fast-forward window. Typical
-    /// pattern: invoke once from the spine owner, immediately before
-    /// attaching the group's tiles.
+    /// Calling it while members are actively consuming can race with
+    /// concurrent claims and silently lose any messages the producer wrote in
+    /// the fast-forward window. Typical pattern: invoke once from the spine
+    /// owner, immediately before attaching the group's tiles.
     pub fn fast_forward_collaborative_group(&self, label: &str) {
         let key = format!("{}[{}].{}.collab", binary_name(), current_pid(), label);
         let cursor = self.group_cursor(&key);
@@ -833,10 +849,11 @@ pub struct ConsumerBare<T> {
     is_running: u8,               // 25
     exclusive_cursor: bool,       // 26: cursor written only by this consumer (broadcast)
     start: Option<StartPosition>, // 27: None until set; see `set_start`
-    _pad: [u8; 5],                // 32
+    shift: u8,                    // 28: (mask + 1).trailing_zeros() as u8
+    _pad: [u8; 4],                // 32
     cursor: *const AtomicUsize,   // 40
     label: &'static str,          // 56 (ptr + len)
-    queue: Queue<T>,              // 64 fat ptr: (usize, pointer)
+    queue: Queue<T>,              // 72 fat ptr: (usize, pointer)
 }
 
 unsafe impl<T> Send for ConsumerBare<T> {}
@@ -850,7 +867,8 @@ impl<T: Copy> ConsumerBare<T> {
             is_running: 1,
             exclusive_cursor: false,
             start: None,
-            _pad: [0; 5],
+            shift: (queue.header.mask + 1).trailing_zeros() as u8,
+            _pad: [0; 4],
             cursor: std::ptr::null(),
             label,
             queue,
@@ -873,6 +891,13 @@ impl<T: Copy> ConsumerBare<T> {
     pub fn new_collaborative_test(queue: Queue<T>, label: &'static str) -> Self {
         let mut s = Self::new(queue, label);
         s.try_init_collaborative();
+        s
+    }
+
+    #[cfg(test)]
+    pub fn new_collaborative_lazy_test(queue: Queue<T>, label: &'static str) -> Self {
+        let mut s = Self::new(queue, label);
+        s.try_init_collaborative_lazy();
         s
     }
 
@@ -923,7 +948,7 @@ impl<T: Copy> ConsumerBare<T> {
     #[inline]
     fn set_pos(&mut self, count: usize) {
         self.pos = self.get_pos(count);
-        let lap = count >> (self.mask + 1).trailing_zeros();
+        let lap = count >> self.shift;
         self.expected_version = (lap * 2 + 2) as u64;
     }
 
@@ -964,6 +989,16 @@ impl<T: Copy> ConsumerBare<T> {
             .max(1);
 
         self.acquire_specific_slot(delta);
+    }
+
+    #[inline]
+    fn recover_collaborative_lazy(&mut self) {
+        if self.exclusive_cursor {
+            self.acquire_earliest_available_slot();
+        } else {
+            let target = self.queue.count().saturating_sub(self.queue.len());
+            unsafe { &*self.cursor }.fetch_max(target, Ordering::Relaxed);
+        }
     }
 
     /// Start where a first read would, set by [`Self::set_start`], without
@@ -1030,10 +1065,28 @@ impl<T: Copy> ConsumerBare<T> {
         if self.cursor.is_null() {
             self.init_collaborative();
         }
+        debug_assert_ne!(
+            self.pos,
+            usize::MAX,
+            "cannot mix lazy and eager collaborative reads on the same consumer"
+        );
+    }
+
+    #[inline]
+    fn try_init_collaborative_lazy(&mut self) {
+        if self.cursor.is_null() {
+            self.init_collaborative_cursor(true);
+        }
     }
 
     #[inline(never)]
     fn init_collaborative(&mut self) {
+        self.init_collaborative_cursor(false);
+        self.acquire_next_slot();
+    }
+
+    #[inline(never)]
+    fn init_collaborative_cursor(&mut self, lazy: bool) {
         // Only the member that creates the group's cursor sets where it starts,
         // so a later member cannot move a group that is already reading.
         let start = self.start;
@@ -1043,7 +1096,7 @@ impl<T: Copy> ConsumerBare<T> {
         };
         let len = self.queue.len();
         let key = format!("{}[{}].{}.collab", binary_name(), current_pid(), self.label);
-        let (cursor, created) = self.queue.group_cursor_at(&key, |count| match start {
+        let (cursor, created) = self.queue.group_cursor_at(&key, lazy, |count| match start {
             Some(StartPosition::Live) => count,
             Some(StartPosition::Session) => capped_session_start(session, count, len),
             None => 0,
@@ -1052,7 +1105,6 @@ impl<T: Copy> ConsumerBare<T> {
         if let (Some(StartPosition::Session), Some(first)) = (start, created) {
             self.warn_skipped(session, first);
         }
-        self.acquire_next_slot();
     }
 
     /// Nonblocking consume returning either Ok(()) or a `ReadError`
@@ -1074,6 +1126,89 @@ impl<T: Copy> ConsumerBare<T> {
         self.queue.consume(el, slot_pos, slot_ver)?;
         self.acquire_next_slot();
         Ok((slot_pos, slot_ver))
+    }
+
+    /// Nonblocking collaborative consume that claims a slot on the shared
+    /// cursor only once it is ready, avoiding head-of-line blocking when
+    /// workers run variable-duration or slow jobs.
+    #[inline]
+    pub fn try_consume_collaborative_lazy(&mut self, el: &mut T) -> Result<(), ReadError> {
+        self.try_consume_with_epoch_collaborative_lazy(el).map(|_| ())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_collaborative_sped_past(&self, cursor: &AtomicUsize, seq: usize) -> Option<usize> {
+        // Reload before treating this as a group overrun: another worker may
+        // have already claimed `seq` while we were stalled.
+        let current = cursor.load(Ordering::Relaxed);
+        if current != seq {
+            return Some(current);
+        }
+        let target = self.queue.count().saturating_sub(self.queue.len()).max(seq + 1);
+        let prev = cursor.fetch_max(target, Ordering::Relaxed);
+        if prev != seq {
+            return Some(prev.max(target));
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_collaborative_seqlock_overrun(&mut self) -> ReadError {
+        self.recover_collaborative_lazy();
+        ReadError::SpedPast
+    }
+
+    /// Like `try_consume_collaborative_lazy` but also returns
+    /// `(slot_pos, slot_version)` for the consumed slot.
+    #[inline]
+    pub fn try_consume_with_epoch_collaborative_lazy(
+        &mut self,
+        el: &mut T,
+    ) -> Result<(usize, u64), ReadError> {
+        self.try_init_collaborative_lazy();
+        if self.exclusive_cursor {
+            return self.try_consume_with_epoch(el);
+        }
+        debug_assert_eq!(
+            self.pos,
+            usize::MAX,
+            "cannot mix eager and lazy collaborative reads on the same consumer"
+        );
+        let cursor = unsafe { &*self.cursor };
+        let mask = self.mask;
+        let shift = self.shift;
+        let mut seq = cursor.load(Ordering::Relaxed);
+
+        loop {
+            let pos = seq & mask;
+            let expected_ver = ((seq >> shift) * 2 + 2) as u64;
+            let slot = self.queue.load(pos);
+            let ver = slot.version.load(Ordering::Acquire);
+
+            if ver < expected_ver {
+                return Err(ReadError::Empty);
+            }
+
+            if ver > expected_ver {
+                if let Some(next_seq) = self.handle_collaborative_sped_past(cursor, seq) {
+                    seq = next_seq;
+                    continue;
+                }
+                return Err(ReadError::SpedPast);
+            }
+
+            match cursor.compare_exchange_weak(seq, seq + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    return match slot.read_validated(el, expected_ver) {
+                        Ok(()) => Ok((pos, expected_ver)),
+                        Err(_) => Err(self.handle_collaborative_seqlock_overrun()),
+                    };
+                }
+                Err(actual) => seq = actual,
+            }
+        }
     }
 
     #[inline]
@@ -1112,6 +1247,7 @@ impl<T: Copy> ConsumerBare<T> {
             (*consumer_ptr).pos = usize::MAX;
             (*consumer_ptr).expected_version = 0;
             (*consumer_ptr).mask = queue.header.mask;
+            (*consumer_ptr).shift = (queue.header.mask + 1).trailing_zeros() as u8;
             (*consumer_ptr).cursor = std::ptr::null();
             (*consumer_ptr).exclusive_cursor = false;
             (*consumer_ptr).start = None;
@@ -1178,6 +1314,11 @@ impl<T: 'static + Copy> Consumer<T> {
         Self::from_bare(ConsumerBare::new_collaborative_test(queue, label))
     }
 
+    #[cfg(test)]
+    pub fn new_collaborative_lazy_test(queue: Queue<T>, label: &'static str) -> Self {
+        Self::from_bare(ConsumerBare::new_collaborative_lazy_test(queue, label))
+    }
+
     /// Subscribe without consuming; see [`ConsumerBare::subscribe_broadcast`].
     #[inline]
     pub fn subscribe_broadcast(&mut self) {
@@ -1189,11 +1330,11 @@ impl<T: 'static + Copy> Consumer<T> {
         self.bare.set_start(start);
     }
 
-    /// Replaces the default diagnostic when `consume` or
-    /// `consume_collaborative` encounters [`ReadError::SpedPast`]. The
-    /// callback runs once before each recovery, even with logging disabled.
-    /// Reads that return the error to the caller leave reporting and
-    /// recovery to the caller.
+    /// Replaces the default diagnostic when `consume`,
+    /// `consume_collaborative`, or `consume_collaborative_lazy` encounters
+    /// [`ReadError::SpedPast`]. The callback runs once per recovery, even with
+    /// logging disabled. Reads that return the error to the caller leave
+    /// reporting and recovery to the caller.
     pub fn set_on_lap(&mut self, on_lap: fn()) {
         self.on_lap = Some(on_lap);
     }
@@ -1247,6 +1388,16 @@ impl<T: 'static + Copy> Consumer<T> {
         self.bare.reset();
     }
 
+    #[cold]
+    #[inline(never)]
+    fn report_collaborative_lap(&self) {
+        if let Some(on_lap) = self.on_lap {
+            on_lap();
+        } else if self.should_log {
+            safe_panic!("Consumer<{}> collaborative got sped past.", std::any::type_name::<T>());
+        }
+    }
+
     #[inline]
     pub fn consume_collaborative<F>(&mut self, mut f: F) -> bool
     where
@@ -1267,15 +1418,33 @@ impl<T: 'static + Copy> Consumer<T> {
             }
             Err(ReadError::Empty) => false,
             Err(ReadError::SpedPast) => {
-                if let Some(on_lap) = self.on_lap {
-                    on_lap();
-                } else if self.should_log {
-                    safe_panic!(
-                        "Consumer<{}> collaborative got sped past.",
-                        std::any::type_name::<T>()
-                    );
-                }
+                self.report_collaborative_lap();
                 self.bare.acquire_earliest_available_slot();
+                false
+            }
+        }
+    }
+
+    /// Like [`Self::consume_collaborative`], but claims a slot on the shared
+    /// cursor only once it is ready instead of pre-claiming future slots.
+    /// Do not mix eager and lazy collaborative reads on the same consumer or
+    /// group.
+    #[inline]
+    pub fn consume_collaborative_lazy<F>(&mut self, mut f: F) -> bool
+    where
+        F: FnMut(&mut T),
+    {
+        match self.bare.try_consume_collaborative_lazy(&mut self.message) {
+            Ok(()) => {
+                f(&mut self.message);
+                true
+            }
+            Err(ReadError::Empty) => false,
+            Err(ReadError::SpedPast) => {
+                self.report_collaborative_lap();
+                if self.bare.exclusive_cursor {
+                    self.bare.acquire_earliest_available_slot();
+                }
                 false
             }
         }
@@ -1295,6 +1464,17 @@ impl<T: 'static + Copy> Consumer<T> {
         let slot_ver = self.bare.expected_version;
         self.bare.queue.consume(&mut self.message, slot_pos, slot_ver)?;
         self.bare.acquire_next_slot();
+        Ok((&self.message, slot_pos, slot_ver))
+    }
+
+    /// Like [`Self::try_consume_with_epoch_collaborative`], but claims a slot
+    /// only once it is ready instead of pre-claiming future slots.
+    #[inline]
+    pub fn try_consume_with_epoch_collaborative_lazy(
+        &mut self,
+    ) -> Result<(&T, usize, u64), ReadError> {
+        let (slot_pos, slot_ver) =
+            self.bare.try_consume_with_epoch_collaborative_lazy(&mut self.message)?;
         Ok((&self.message, slot_pos, slot_ver))
     }
 
@@ -1324,6 +1504,11 @@ impl<T: 'static + Copy> Consumer<T> {
     #[inline]
     pub fn recover_collaborative_after_error(&mut self) {
         self.bare.acquire_earliest_available_slot();
+    }
+
+    #[inline]
+    pub fn recover_collaborative_lazy_after_error(&mut self) {
+        self.bare.recover_collaborative_lazy();
     }
 
     #[inline]
