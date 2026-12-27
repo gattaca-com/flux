@@ -1984,6 +1984,7 @@ dependencies = [
  "flux-timing",
  "flux-utils",
  "flux-versioned-types-macros",
+ "rustc-hash",
  "serde",
  "tracing",
  "type-hash",

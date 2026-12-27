@@ -10,11 +10,12 @@
 //! XOR). `version` pins the header, timestamp record, and zstd; bump it when
 //! any of them change.
 
-use std::{collections::HashMap, mem::MaybeUninit};
+use std::{collections::VecDeque, mem::MaybeUninit};
 
 use byte_stable::ByteStable;
 use flux_timing::{IngestionTime, InternalMessage, Nanos};
 use flux_utils::{ArrayStr, TruncatingVec};
+use rustc_hash::FxHashMap;
 use zstd::zstd_safe::{self, CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
 
 use crate::{
@@ -517,10 +518,61 @@ struct ActiveFlush {
     meta_len: u32,
     comp_off: usize,
     meta_type_hash: u64,
-    leaf_off: usize,
     decompressed_len: usize,
-    pos: usize,
     comp_written: usize,
+}
+
+const CHUNK_MIN: usize = 4 * 1024;
+const CHUNK_MAX: usize = 4 * 1024 * 1024;
+
+/// An append-only byte queue in chunks of at most [`CHUNK_MAX`]. Growing never
+/// copies what it holds: doubling one multi-GiB buffer stalls its thread for
+/// about a second. Reading frees each chunk once it is consumed.
+#[derive(Default)]
+struct ChunkedBytes {
+    chunks: VecDeque<Vec<u8>>,
+    /// Bytes of the first chunk already consumed.
+    read: usize,
+    len: usize,
+}
+
+impl ChunkedBytes {
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        self.len += bytes.len();
+        if let Some(last) = self.chunks.back_mut() &&
+            last.capacity() - last.len() >= bytes.len()
+        {
+            last.extend_from_slice(bytes);
+            return;
+        }
+        self.extend_new_chunk(bytes);
+    }
+
+    #[cold]
+    fn extend_new_chunk(&mut self, bytes: &[u8]) {
+        let size = self.len.next_power_of_two().clamp(CHUNK_MIN, CHUNK_MAX).max(bytes.len());
+        let mut chunk = Vec::with_capacity(size);
+        chunk.extend_from_slice(bytes);
+        self.chunks.push_back(chunk);
+    }
+
+    /// The next unread bytes, at most `max`; empty once all are consumed.
+    fn peek(&self, max: usize) -> &[u8] {
+        let Some(first) = self.chunks.front() else { return &[] };
+        let unread = &first[self.read..];
+        &unread[..unread.len().min(max)]
+    }
+
+    /// Consumes `n` bytes that [`peek`](Self::peek) returned.
+    fn consume(&mut self, n: usize) {
+        self.read += n;
+        self.len -= n;
+        if self.chunks.front().is_some_and(|first| self.read == first.len()) {
+            self.chunks.pop_front();
+            self.read = 0;
+        }
+    }
 }
 
 struct TypedBuffer {
@@ -529,15 +581,41 @@ struct TypedBuffer {
     n_messages: u32,
     publish_t_first: Nanos,
     publish_t_last: Nanos,
-    timestamps: TruncatingVec<u8>,
-    leaves: TruncatingVec<u8>,
+    timestamps: ChunkedBytes,
+    /// Zeros a flush still has to write between the timestamps and the leaves.
+    pad: usize,
+    leaves: ChunkedBytes,
+}
+
+impl TypedBuffer {
+    /// The next bytes a flush compresses, at most `max`; empty at the end.
+    fn peek(&self, max: usize) -> &[u8] {
+        if self.timestamps.len > 0 {
+            self.timestamps.peek(max)
+        } else if self.pad > 0 {
+            &ZERO_PAD[..self.pad.min(max)]
+        } else {
+            self.leaves.peek(max)
+        }
+    }
+
+    /// Consumes `n` bytes that [`peek`](Self::peek) returned.
+    fn consume(&mut self, n: usize) {
+        if self.timestamps.len > 0 {
+            self.timestamps.consume(n);
+        } else if self.pad > 0 {
+            self.pad -= n;
+        } else {
+            self.leaves.consume(n);
+        }
+    }
 }
 
 /// Buffers messages per leaf type; [`flush`](Self::flush) emits one [`Blob`]
 /// per type.
 #[derive(Default)]
 pub struct BlobCache {
-    buffers: HashMap<&'static str, TypedBuffer>,
+    buffers: FxHashMap<&'static str, TypedBuffer>,
     build: Scratch,
     cctx: Option<CCtx<'static>>,
     active: Option<ActiveFlush>,
@@ -613,7 +691,7 @@ impl BlobCache {
         } else {
             let Some((&name, buf)) = self
                 .buffers
-                .iter()
+                .iter_mut()
                 .filter(|(_, buf)| buf.n_messages > 0)
                 .min_by_key(|(name, _)| **name)
             else {
@@ -621,8 +699,9 @@ impl BlobCache {
             };
             let meta_bytes = ByteStable::as_bytes(user_meta);
             let comp_off = size_of::<BlobHeader>() + meta_bytes.len().next_multiple_of(ALIGN);
-            let leaf_off = buf.timestamps.len().next_multiple_of(buf.align as usize);
-            let decompressed_len = leaf_off + buf.leaves.len();
+            let leaf_off = buf.timestamps.len.next_multiple_of(buf.align as usize);
+            let decompressed_len = leaf_off + buf.leaves.len;
+            buf.pad = leaf_off - buf.timestamps.len;
             self.build.resize(comp_off);
             let tail = &mut self.build.as_mut_bytes()[size_of::<BlobHeader>()..comp_off];
             tail[..meta_bytes.len()].copy_from_slice(meta_bytes);
@@ -640,9 +719,7 @@ impl BlobCache {
                 meta_len: meta_bytes.len() as u32,
                 comp_off,
                 meta_type_hash: U::TYPE_HASH,
-                leaf_off,
                 decompressed_len,
-                pos: 0,
                 comp_written: 0,
             })
         };
@@ -651,18 +728,13 @@ impl BlobCache {
         let cctx = self.cctx.as_mut().expect("active flush cctx initialized");
         let out_chunk = CCtx::out_size().min(zstd_safe::compress_bound(active.decompressed_len));
         let mut remaining = budget_bytes.max(1);
-        let ts_len = buf.timestamps.len();
-
-        while remaining > 0 && active.pos < active.decompressed_len {
-            let slice = if active.pos < ts_len {
-                &buf.timestamps[active.pos..]
-            } else if active.pos < active.leaf_off {
-                &ZERO_PAD[active.pos - ts_len..active.leaf_off - ts_len]
-            } else {
-                &buf.leaves[active.pos - active.leaf_off..]
-            };
-            let take = slice.len().min(remaining);
-            let mut inp = InBuffer::around(&slice[..take]);
+        while remaining > 0 {
+            let slice = buf.peek(remaining);
+            if slice.is_empty() {
+                break;
+            }
+            let take = slice.len();
+            let mut inp = InBuffer::around(slice);
             while inp.pos < inp.src.len() {
                 let written = active.comp_off + active.comp_written;
                 let (n, res) = self
@@ -671,10 +743,10 @@ impl BlobCache {
                 res.expect("zstd stream compression failed");
                 active.comp_written += n;
             }
-            active.pos += take;
+            buf.consume(take);
             remaining -= take;
         }
-        if active.pos < active.decompressed_len {
+        if !buf.peek(1).is_empty() {
             return true;
         }
 
@@ -702,8 +774,6 @@ impl BlobCache {
             publish_t_last: buf.publish_t_last,
             type_name: ArrayStr::from_str_truncate(active.name),
         };
-        buf.timestamps.clear();
-        buf.leaves.clear();
         buf.n_messages = 0;
 
         self.build.finish_blob(&header, active.comp_off + active.comp_written);
@@ -730,8 +800,9 @@ impl VisitorVersionedLeaf for Push<'_> {
             n_messages: 0,
             publish_t_first: Nanos(0),
             publish_t_last: Nanos(0),
-            timestamps: TruncatingVec::default(),
-            leaves: TruncatingVec::default(),
+            timestamps: ChunkedBytes::default(),
+            pad: 0,
+            leaves: ChunkedBytes::default(),
         });
         // Min/max: one leaf type can arrive from several queues.
         let publish = timestamp.publish_t_real;
