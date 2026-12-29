@@ -28,12 +28,19 @@ impl Producers {
     fn for_current_thread() -> Self {
         let dir = QUEUE_DIR.get().expect("enable_profiler locks the queue dir before production");
         let token = thread_token();
+        // Create companion sample rings before the marks ring: readers discover
+        // threads via the marks ring and look up the sample rings once.
+        #[cfg(feature = "perf")]
+        let perf = Producer::from(dir.ring::<PerfSample>(&token));
+        #[cfg(feature = "alloc-profile")]
+        let alloc = Producer::from(dir.ring::<AllocSample>(&token));
+        let marks = Producer::from(dir.ring::<Mark>(&token));
         Self {
-            marks: Producer::from(dir.ring::<Mark>(&token)),
+            marks,
             #[cfg(feature = "perf")]
-            perf: Producer::from(dir.ring::<PerfSample>(&token)),
+            perf,
             #[cfg(feature = "alloc-profile")]
-            alloc: Producer::from(dir.ring::<AllocSample>(&token)),
+            alloc,
         }
     }
 

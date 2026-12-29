@@ -119,6 +119,8 @@ fn main() -> ExitCode {
     let mut last_dump = Instant::now();
     let mut dumps = 0u32;
     let mut iterations = 0u32;
+    let mut any_loss = false;
+    let mut mem_limit_hit = false;
     loop {
         let mut stopping = STOP.load(Ordering::Acquire);
         let more = reader.poll();
@@ -130,6 +132,7 @@ fn main() -> ExitCode {
         }
         if reader.events().retained_bytes() as u64 >= args.max_mem.as_u64() {
             eprintln!("reached --max-mem limit ({})", args.max_mem);
+            mem_limit_hit = true;
             stopping = true;
         }
         if stopping {
@@ -142,6 +145,7 @@ fn main() -> ExitCode {
             last_dump.elapsed() >= every &&
             reader.events().threads().any(|t| !t.marks.is_empty())
         {
+            any_loss |= reader.events().threads().any(|t| t.loss.is_lossy());
             if let Err(e) = reader.dump_and_release(&mut file) {
                 eprintln!("failed to write {}: {e}", out.display());
                 return ExitCode::FAILURE;
@@ -159,6 +163,13 @@ fn main() -> ExitCode {
         }
     }
 
+    // Drain any trailing buffered entries in already-attached rings (up to a
+    // bounded budget so an active producer cannot block shutdown indefinitely),
+    // unless we stopped specifically because `--max-mem` was reached.
+    if !mem_limit_hit {
+        drain_remaining(&mut reader, args.max_mem.as_u64());
+    }
+
     // Everything the interval dumps left behind — the in-flight frames, or the
     // whole capture when no interval was asked for.
     if let Err(e) = reader.events().write_trace(&mut file) {
@@ -166,12 +177,22 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let events = reader.events();
+    any_loss |= events.threads().any(|t| t.loss.is_lossy());
     println!("exported {} threads → {}", events.threads().count(), out.display());
     if dumps > 0 {
         println!("{dumps} interval dumps preceded it in the same file");
     }
-    if events.threads().any(|t| t.loss.is_lossy()) {
+    if any_loss {
         eprintln!("warning: events were lost (producer outran the reader); the trace has holes");
     }
     ExitCode::SUCCESS
+}
+
+fn drain_remaining(reader: &mut CrossProcessReader, max_mem: u64) {
+    const MAX_SHUTDOWN_POLLS: usize = 1024;
+    for _ in 0..MAX_SHUTDOWN_POLLS {
+        if reader.events().retained_bytes() as u64 >= max_mem || !reader.poll_attached() {
+            break;
+        }
+    }
 }

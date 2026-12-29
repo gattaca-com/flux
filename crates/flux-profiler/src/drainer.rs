@@ -83,6 +83,7 @@ pub struct EventsDrainer {
     dir: QueueDir,
     threads: FxHashMap<String, Option<ThreadDrainer>>,
     meta: FlamegraphMeta,
+    names_bytes: usize,
     clocks: SocketClocks,
     min_frame_ns: u64,
 }
@@ -90,12 +91,15 @@ pub struct EventsDrainer {
 impl EventsDrainer {
     pub(super) fn new(dir: QueueDir, schema: Schema) -> Self {
         let mut names = FxHashMap::default();
-        names.insert(MISSED_ID, "<missed>".to_string());
+        let missed = "<missed>".to_string();
+        let names_bytes = missed.capacity() + size_of::<(u64, String)>();
+        names.insert(MISSED_ID, missed);
         let meta = FlamegraphMeta { names, schema };
         Self {
             dir,
             threads: FxHashMap::default(),
             meta,
+            names_bytes,
             clocks: SocketClocks::calibrate(),
             min_frame_ns: 0,
         }
@@ -121,9 +125,19 @@ impl EventsDrainer {
                     .ok()
             });
         }
+        self.poll_attached(resolver)
+    }
+
+    pub(super) fn poll_attached(&mut self, resolver: &impl FrameResolver) -> bool {
         let mut more = false;
         for thread in self.threads.values_mut().flatten() {
-            more |= thread.poll(&mut self.meta.names, resolver, &self.clocks, self.min_frame_ns);
+            more |= thread.poll(
+                &mut self.meta.names,
+                &mut self.names_bytes,
+                resolver,
+                &self.clocks,
+                self.min_frame_ns,
+            );
         }
         more
     }
@@ -150,7 +164,8 @@ impl EventsDrainer {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.threads.values().flatten().map(|t| t.events.retained_bytes()).sum()
+        self.threads.values().flatten().map(ThreadDrainer::retained_bytes).sum::<usize>() +
+            self.names_bytes
     }
 
     pub fn write_trace(&self, out: impl io::Write) -> io::Result<()> {
@@ -301,6 +316,7 @@ impl ThreadDrainer {
     fn poll(
         &mut self,
         names: &mut FxHashMap<u64, String>,
+        names_bytes: &mut usize,
         resolver: &impl FrameResolver,
         clocks: &SocketClocks,
         min_frame_ns: u64,
@@ -319,7 +335,11 @@ impl ThreadDrainer {
             if mark.is_open() {
                 let id = mark.id;
                 names.entry(id).or_insert_with(|| {
-                    resolver.resolve(id, mark.name_len()).unwrap_or_else(|| format!("unknown_{id}"))
+                    let name = resolver
+                        .resolve(id, mark.name_len())
+                        .unwrap_or_else(|| format!("unknown_{id}"));
+                    *names_bytes += name.capacity() + size_of::<(u64, String)>();
+                    name
                 });
                 if self.open_ids.is_empty() {
                     self.frame_start = self.events.marks.len();
@@ -443,6 +463,12 @@ impl ThreadDrainer {
         // The in-flight top-level frame's open (if any) is now at index 0.
         self.frame_start = 0;
         self.dumped_loss = Loss { missed: self.rings.missed(), dropped: self.unmatched_closes };
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.events.retained_bytes() +
+            self.rings.retained_bytes() +
+            self.open_ids.capacity() * size_of::<u64>()
     }
 }
 

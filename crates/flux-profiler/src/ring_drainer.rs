@@ -75,6 +75,10 @@ impl<T: RingEntry> RingDrainer<T> {
         });
         taken.flatten().or(fallback).unwrap_or_default()
     }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.pending.capacity() * size_of::<T>()
+    }
 }
 
 pub(super) struct Rings {
@@ -112,6 +116,12 @@ impl Rings {
 
     pub(super) fn missed(&self) -> u64 {
         self.marks.missed
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.marks.retained_bytes() +
+            self.perf.as_ref().map_or(0, RingDrainer::retained_bytes) +
+            self.alloc.as_ref().map_or(0, RingDrainer::retained_bytes)
     }
 }
 

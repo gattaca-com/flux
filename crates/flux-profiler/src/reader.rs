@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -44,6 +44,11 @@ impl CrossProcessReader {
         self.drainer.poll(&self.resolver)
     }
 
+    /// Drains already-discovered thread rings without scanning for new ones.
+    pub fn poll_attached(&mut self) -> bool {
+        self.drainer.poll_attached(&self.resolver)
+    }
+
     pub fn events(&self) -> &EventsDrainer {
         &self.drainer
     }
@@ -57,47 +62,66 @@ impl CrossProcessReader {
     }
 }
 
+const STATE_RUNNING: u8 = 0;
+const STATE_DRAIN: u8 = 1;
+const STATE_ABORT: u8 = 2;
+
 pub struct InProcessReader {
-    stop: Arc<AtomicBool>,
-    handle: JoinHandle<EventsDrainer>,
+    state: Arc<AtomicU8>,
+    handle: Option<JoinHandle<EventsDrainer>>,
 }
 
 impl InProcessReader {
     pub fn start() -> Self {
         enable_profiler(&in_process_app());
         let dir = QUEUE_DIR.get().expect("enable_profiler locked it").clone();
-        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(STATE_RUNNING));
         let handle = {
-            let stop = stop.clone();
+            let state = state.clone();
             thread::Builder::new()
                 .name("flamegraph-reader".to_owned())
-                .spawn(move || Self::run(&stop, dir))
+                .spawn(move || Self::run(&state, dir))
                 .expect("spawn flamegraph reader")
         };
-        Self { stop, handle }
+        Self { state, handle: Some(handle) }
     }
 
-    pub fn collect(self) -> EventsDrainer {
-        self.stop.store(true, Ordering::Release);
-        self.handle.join().unwrap_or_else(|_| {
+    pub fn collect(mut self) -> EventsDrainer {
+        self.state.store(STATE_DRAIN, Ordering::Release);
+        self.handle.take().expect("reader thread already joined").join().unwrap_or_else(|_| {
             let dir = QUEUE_DIR.get().expect("start locked it").clone();
             EventsDrainer::new(dir, Schema::local().clone())
         })
     }
 
-    fn run(stop: &AtomicBool, dir: QueueDir) -> EventsDrainer {
+    fn run(state: &AtomicU8, dir: QueueDir) -> EventsDrainer {
         let mut drainer = EventsDrainer::new(dir, Schema::local().clone());
         loop {
-            let stopping = stop.load(Ordering::Acquire);
-            let more = drainer.poll(&InProcessSymbolsResolver);
-            if stopping && !more {
-                break;
-            }
-            if !more {
-                thread::sleep(Duration::from_millis(1));
+            match state.load(Ordering::Acquire) {
+                STATE_ABORT => break,
+                STATE_DRAIN => {
+                    if !drainer.poll(&InProcessSymbolsResolver) {
+                        break;
+                    }
+                }
+                _ => {
+                    let more = drainer.poll(&InProcessSymbolsResolver);
+                    if !more && state.load(Ordering::Acquire) == STATE_RUNNING {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
             }
         }
         drainer
+    }
+}
+
+impl Drop for InProcessReader {
+    fn drop(&mut self) {
+        self.state.store(STATE_ABORT, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -347,5 +371,45 @@ pub(crate) mod tests {
             0,
             "no samples fabricated from the lost prefix"
         );
+    }
+
+    #[test]
+    fn dropping_in_process_reader_stops_background_thread() {
+        use std::sync::{Barrier, atomic::AtomicBool};
+
+        let _guard = ShmemGuard::new();
+        let reader = InProcessReader::start();
+        let state = Arc::clone(&reader.state);
+
+        // Drop the reader while a busy producer is actively pushing marks: Drop
+        // must abort promptly and join the background thread instead of hanging.
+        let started = Arc::new(Barrier::new(2));
+        let keep_producing = Arc::new(AtomicBool::new(true));
+        let started_bg = Arc::clone(&started);
+        let flag = Arc::clone(&keep_producing);
+        let producer = thread::Builder::new()
+            .name("drop-busy-producer".to_owned())
+            .spawn(move || {
+                record_open("busy");
+                record_close("busy");
+                started_bg.wait();
+                while flag.load(Ordering::Relaxed) {
+                    record_open("busy");
+                    record_close("busy");
+                }
+            })
+            .unwrap();
+
+        started.wait();
+        drop(reader);
+        assert_eq!(state.load(Ordering::Acquire), STATE_ABORT);
+        assert_eq!(
+            Arc::strong_count(&state),
+            1,
+            "reader thread must have exited before Drop returned"
+        );
+
+        keep_producing.store(false, Ordering::Relaxed);
+        producer.join().unwrap();
     }
 }
