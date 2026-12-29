@@ -18,8 +18,12 @@ fn unused_addr() -> SocketAddr {
     addr
 }
 
-fn process_mapping_count() -> usize {
-    std::fs::read_to_string("/proc/self/maps").unwrap().lines().count()
+fn shm_mapping_count() -> usize {
+    std::fs::read_to_string("/proc/self/maps")
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("/dev/shm/"))
+        .count()
 }
 
 fn wait_for_connection(
@@ -71,7 +75,7 @@ fn reconnects_reuse_telemetry_mappings() {
 
     let mut server_token =
         wait_for_connection(&mut network, server_group, client_group, client_token);
-    let mappings_after_first_connect = process_mapping_count();
+    let mappings_after_first_connect = shm_mapping_count();
 
     for _ in 0..5 {
         assert!(network.disconnect(server_token));
@@ -94,6 +98,7 @@ fn reconnects_reuse_telemetry_mappings() {
         server_token = wait_for_connection(&mut network, server_group, client_group, client_token);
     }
 
-    assert_eq!(process_mapping_count(), mappings_after_first_connect);
+    let mappings_after_reconnects = shm_mapping_count();
     cleanup_shmem(&shmem);
+    assert_eq!(mappings_after_reconnects, mappings_after_first_connect);
 }

@@ -16,7 +16,7 @@ fn shm_mapping_count() -> usize {
 fn rescans_reuse_the_queues_of_idle_timers() {
     let shmem = shmem_dir(APP_NAME);
     cleanup_shmem(&shmem);
-    let mut timer = Timer::new(APP_NAME, "idle");
+    let _timer = Timer::new(APP_NAME, "idle");
     let mut timekeeper = TimeKeeper::default();
 
     timekeeper.check_new_queues(APP_NAME);
@@ -27,6 +27,9 @@ fn rescans_reuse_the_queues_of_idle_timers() {
     let mappings_after_rescans = shm_mapping_count();
     let listed_while_idle = timekeeper.timers.len();
 
+    // Replacing an idle timer's backing queues must still be picked up on rescan.
+    cleanup_shmem(&shmem);
+    let mut timer = Timer::new(APP_NAME, "idle");
     timer.emit_processing_from_nanos(Nanos(0), Nanos(1_000));
     timekeeper.check_new_queues(APP_NAME);
     cleanup_shmem(&shmem);

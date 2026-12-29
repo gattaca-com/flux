@@ -531,14 +531,10 @@ impl TcpManager {
         self.accepted_timers
     }
 
-    /// Takes in a connection another group released.
+    /// Takes in an accepted connection another group released.
     pub(crate) fn adopt(&mut self, mut connection: Connection) {
-        connection.timers = match connection.kind {
-            ConnectionKind::Accepted => self.accepted_timers(),
-            ConnectionKind::Outbound => {
-                NetworkTimers::outbound(&self.config, connection.token, connection.peer_addr)
-            }
-        };
+        debug_assert!(matches!(connection.kind, ConnectionKind::Accepted));
+        connection.timers = self.accepted_timers();
         self.push_connection(connection);
     }
 
@@ -582,6 +578,7 @@ impl TcpManager {
             #[cfg(feature = "tls")]
             tls: None,
         });
+        self.accepted_timers();
         Ok(token)
     }
 

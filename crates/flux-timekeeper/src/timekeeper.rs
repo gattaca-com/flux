@@ -455,9 +455,9 @@ pub struct TimeKeeper {
     timer_data: TimerDatas,
     tile_metrics: TileMetricsView,
 
-    /// By shm object, because an opened queue stays mapped for the life of the
-    /// process and idle timers are rescanned.
-    opened_queues: HashMap<String, Queue<TimingMessage>>,
+    /// By flink path (`(os_id, queue)`), because an opened queue stays mapped
+    /// for the life of the process and idle timers are rescanned.
+    opened_queues: HashMap<String, (String, Queue<TimingMessage>)>,
 
     pub timers: HashMap<String, TimerDataState>,
     pub timers_list_state: ListState,
@@ -603,11 +603,19 @@ impl TimeKeeper {
 
     fn open_queue(&mut self, flink: &str) -> Option<Queue<TimingMessage>> {
         let os_id = std::fs::read_to_string(flink).ok()?;
-        if let Some(queue) = self.opened_queues.get(&os_id) {
+        let os_id = os_id.trim();
+        if os_id.is_empty() {
+            return None;
+        }
+        if let Some((seen, queue)) = self.opened_queues.get(flink) &&
+            seen == os_id
+        {
             return Some(*queue);
         }
         let queue = Queue::try_open_shared(flink).ok()?;
-        self.opened_queues.insert(os_id, queue);
+        if std::fs::read_to_string(flink).ok().as_deref().map(str::trim) == Some(os_id) {
+            self.opened_queues.insert(flink.to_owned(), (os_id.to_owned(), queue));
+        }
         Some(queue)
     }
 
@@ -620,14 +628,12 @@ impl TimeKeeper {
             let name = entry.path().as_os_str().to_str().unwrap().to_string();
             if let Some((_dir, real_name)) = name.split_once("latency-") {
                 if !self.timer_data.contains(real_name) {
-                    let Some(latency_q) =
-                        self.open_queue(&format!("{queues_dir}/latency-{real_name}"))
-                    else {
+                    let latency_flink = format!("{queues_dir}/latency-{real_name}");
+                    let Some(latency_q) = self.open_queue(&latency_flink) else {
                         continue;
                     };
-                    let Some(processing_q) =
-                        self.open_queue(&format!("{queues_dir}/timing-{real_name}"))
-                    else {
+                    let timing_flink = format!("{queues_dir}/timing-{real_name}");
+                    let Some(processing_q) = self.open_queue(&timing_flink) else {
                         continue;
                     };
 
@@ -635,6 +641,9 @@ impl TimeKeeper {
                     if latency_q.count() == 0 && processing_q.count() == 0 {
                         continue;
                     }
+
+                    self.opened_queues.remove(&latency_flink);
+                    self.opened_queues.remove(&timing_flink);
 
                     let view = TimerDataState::new(
                         Consumer::new(latency_q, "timekeeper-latency"),
