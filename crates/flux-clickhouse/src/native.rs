@@ -146,11 +146,13 @@ pub(crate) struct Cursor<'a> {
     /// Bytes that low cardinality keys may still expand into. Every key copies
     /// a dictionary value, so their size is not bounded by the bytes received.
     pub(crate) budget: usize,
+    /// Decoded dictionary bytes beyond their wire representation.
+    pub(crate) expanded_excess: usize,
 }
 
 impl<'a> Cursor<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self { data, invalid: None, too_large: false, budget: usize::MAX }
+        Self { data, invalid: None, too_large: false, budget: usize::MAX, expanded_excess: 0 }
     }
 
     pub(crate) fn remaining(&self) -> usize {
@@ -242,7 +244,9 @@ impl Type {
             return Some(Self::Array(Box::new(Self::parse_nested(args, depth)?)))
         }
         if let Some(args) = Self::args(name, "LowCardinality") {
-            return Some(Self::LowCardinality(Box::new(Self::parse_nested(args, depth)?)))
+            let inner = Self::parse_nested(args, depth)?;
+            return matches!(inner.dictionary().0, Self::Fixed(_) | Self::Str)
+                .then(|| Self::LowCardinality(Box::new(inner)))
         }
         if let Some(args) = Self::args(name, "Tuple") {
             return Some(Self::Tuple(
@@ -361,7 +365,10 @@ impl Type {
             }
             (Self::Array(inner), ColumnBuf::Array { offsets, len, values }) => {
                 let count = cursor.uvarint()?;
-                *len += count;
+                let Some(new_len) = len.checked_add(count) else {
+                    return cursor.fail("array element count overflows")
+                };
+                *len = new_len;
                 offsets.extend_from_slice(&len.to_le_bytes());
                 for _ in 0..count {
                     inner.transpose(cursor, values)?;
@@ -374,7 +381,7 @@ impl Type {
             }
             (Self::LowCardinality(inner), ColumnBuf::Dictionary { dict, index, keys, entries }) => {
                 let (leaf, nullable) = inner.dictionary();
-                if nullable && cursor.u8()? == 1 {
+                if nullable && cursor.u8()? != 0 {
                     keys.push(0);
                     return Some(())
                 }
@@ -512,6 +519,7 @@ impl Type {
         if rows == 0 {
             return Some(Vec::new())
         }
+        let start_remaining = cursor.remaining();
         let flags = cursor.u64()?;
         if flags & NEEDS_GLOBAL_DICTIONARY != 0 {
             return cursor.fail("low cardinality global dictionaries are not supported")
@@ -552,6 +560,9 @@ impl Type {
             cells.push(cell);
         }
         cursor.budget -= decoded;
+        let dict_wire = start_remaining - cursor.remaining();
+        cursor.expanded_excess =
+            cursor.expanded_excess.saturating_add(decoded.saturating_sub(dict_wire));
         Some(cells)
     }
 
@@ -560,7 +571,7 @@ impl Type {
     fn cell(&self, mut value: Vec<u8>) -> Option<Vec<u8>> {
         match self {
             Self::Nullable(inner) => {
-                let is_null = value.remove(0) == 1;
+                let is_null = value.remove(0) != 0;
                 if is_null { None } else { inner.cell(value) }
             }
             Self::LowCardinality(inner) => inner.cell(value),
@@ -581,7 +592,8 @@ pub(crate) struct BlockResume {
     row_count: usize,
     column_count: usize,
     consumed: usize,
-    budget: usize,
+    expanded: usize,
+    expanded_excess: usize,
 }
 
 impl BlockResume {
@@ -609,7 +621,8 @@ impl BlockResume {
             row_count,
             column_count,
             consumed: start - cursor.remaining(),
-            budget: cursor.budget,
+            expanded: 0,
+            expanded_excess: 0,
         })
     }
 }
@@ -727,6 +740,9 @@ impl Output {
             .map(|column| Type::parse(&column.type_name))
             .collect::<Option<Vec<_>>>()
             .ok_or("insert into a column type this client cannot encode")?;
+        if columns.is_empty() && !body.is_empty() {
+            return Err("insert header has no columns for non-empty body")
+        }
         let mut bufs: Vec<_> = types.iter().map(ColumnBuf::new).collect();
         let mut cursor = Cursor::new(body);
         let mut rows = 0;
@@ -762,13 +778,15 @@ impl Output {
         let state = match resume {
             Some(state) => {
                 cursor.bytes(state.consumed)?;
-                cursor.budget = state.budget;
+                cursor.budget = cursor.budget.saturating_sub(state.expanded);
+                cursor.expanded_excess = state.expanded_excess;
                 state
             }
             None => resume.insert(BlockResume::read_header(cursor)?),
         };
         while state.columns.len() < state.column_count {
             let before = cursor.remaining();
+            let budget_before = cursor.budget;
             let name = cursor.owned_string()?;
             let type_name = cursor.owned_string()?;
             let Some(ty) = Type::parse(&type_name) else {
@@ -783,7 +801,8 @@ impl Output {
             }
             state.columns.push(Column { name, type_name });
             state.consumed += before - cursor.remaining();
-            state.budget = cursor.budget;
+            state.expanded = state.expanded.saturating_add(budget_before - cursor.budget);
+            state.expanded_excess = cursor.expanded_excess;
         }
         Some(Self {
             columns: std::mem::take(&mut state.columns),
@@ -922,5 +941,45 @@ mod tests {
         assert_eq!(Type::parse(&name), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(Type::parse("Tuple(`a(b)` UInt8)").is_some());
+    }
+
+    #[test]
+    fn nullable_non_canonical_null_flags_decode_as_none() {
+        let (out, invalid) = decode(&block(1, 2, "Nullable(UInt8)", &[0, 2, 7, 9]));
+        assert_eq!(invalid, None);
+        assert_eq!(out.unwrap().rows, vec![vec![Some(vec![7])], vec![None]]);
+
+        let (out, invalid) = decode(&block(1, 1, "Nullable(Nullable(UInt8))", &[2, 0, 5]));
+        assert_eq!(invalid, None);
+        assert_eq!(out.unwrap().rows, vec![vec![None]]);
+    }
+
+    #[test]
+    fn write_rowbinary_rejects_empty_columns_non_leaf_low_cardinality_and_array_overflow() {
+        let mut out = Vec::new();
+        assert_eq!(
+            Output::write_rowbinary(&[], &[1], &mut out),
+            Err("insert header has no columns for non-empty body")
+        );
+        assert!(Output::write_rowbinary(&[], &[], &mut out).is_ok());
+
+        for bad_type in ["LowCardinality(Nullable(Array(String)))", "LowCardinality(Array(String))"]
+        {
+            let cols = [Column { name: "c".into(), type_name: bad_type.into() }];
+            assert_eq!(
+                Output::write_rowbinary(&cols, &[], &mut out),
+                Err("insert into a column type this client cannot encode"),
+                "type {bad_type} should be rejected"
+            );
+        }
+
+        let cols = [Column { name: "a".into(), type_name: "Array(UInt8)".into() }];
+        let mut body = vec![1, 42];
+        put_uvarint(&mut body, u64::MAX);
+        out.clear();
+        assert_eq!(
+            Output::write_rowbinary(&cols, &body, &mut out),
+            Err("array element count overflows")
+        );
     }
 }

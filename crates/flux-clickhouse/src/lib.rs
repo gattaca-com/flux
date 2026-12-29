@@ -160,7 +160,6 @@ impl Packet {
                 cursor.string()?;
                 let (block, bytes) = if compressed {
                     let raw = read_compressed(cursor, budget)?;
-                    let bytes = raw.len();
                     let mut inner = Cursor::new(&raw);
                     inner.budget = budget;
                     let Some(block) = Output::read_resume(&mut inner, &mut None) else {
@@ -168,12 +167,13 @@ impl Packet {
                         cursor.invalid = inner.invalid.or(Some("compressed block holds no block"));
                         return None
                     };
-                    (block, bytes)
+                    (block, raw.len().saturating_add(inner.expanded_excess))
                 } else {
                     let before = cursor.remaining();
                     cursor.budget = budget;
                     let block = Output::read_resume(cursor, resume)?;
-                    (block, before - cursor.remaining())
+                    let wire = before - cursor.remaining();
+                    (block, wire.saturating_add(cursor.expanded_excess))
                 };
                 Some(Self::Data { block, bytes })
             }
@@ -278,7 +278,7 @@ impl Conn {
                 None
             }
             (State::Busy(flight), Packet::Data { block, bytes }) => {
-                flight.bytes += bytes;
+                flight.bytes = flight.bytes.saturating_add(bytes);
                 if flight.bytes > max_output {
                     return self.fatal(Error::TooLarge)
                 }
@@ -701,6 +701,10 @@ impl ClickHouse {
                     let mut rx = std::mem::take(&mut conn.rx);
                     let mut start = std::mem::take(&mut conn.rx_start);
                     while outcome.is_none() && !matches!(conn.state, State::Dead) {
+                        let remaining_budget = match &conn.state {
+                            State::Busy(flight) => max_output_bytes.saturating_sub(flight.bytes),
+                            _ => max_output_bytes,
+                        };
                         // Native packets carry no length, so a partial packet
                         // is attempted again once more bytes land; a block
                         // resumes after its decoded columns instead of
@@ -708,7 +712,7 @@ impl ClickHouse {
                         match Packet::read(
                             &rx[start..],
                             compressed,
-                            max_output_bytes,
+                            remaining_budget,
                             &mut conn.data_resume,
                         ) {
                             Ok(Some((size, packet))) => {
@@ -736,6 +740,91 @@ impl ClickHouse {
                 }
                 true
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds `packets` copies of one data packet whose wire size is within
+    /// `limit` but whose decoded size is not.
+    fn feed_over_limit(
+        columns: &[Column],
+        body: &[u8],
+        packets: usize,
+        codec: Option<Codec>,
+        limit: usize,
+    ) {
+        let mut raw = Vec::new();
+        Output::write_rowbinary(columns, body, &mut raw).unwrap();
+        let mut payload = Vec::new();
+        for _ in 0..packets {
+            put_uvarint(&mut payload, SERVER_DATA);
+            put_string(&mut payload, b"");
+            push_block(&mut payload, &raw, codec);
+        }
+        assert!(payload.len() < limit);
+
+        let mut net = flux_network::Network::default();
+        let group = net.add_group(TcpGroupConfig::default());
+        let token = Token(1);
+        let mut ch = ClickHouse::new(SocketAddr::from(([127, 0, 0, 1], 9000)), 1)
+            .with_max_output_bytes(limit);
+        ch.group = Some(group);
+        ch.conns.push(Conn {
+            token,
+            state: State::Busy(InFlight {
+                id: QueryId(1),
+                data: None,
+                output: Output::default(),
+                bytes: 0,
+                codec,
+                started: Instant::now(),
+            }),
+            rx: Vec::new(),
+            rx_start: 0,
+            data_resume: None,
+            outbox: Vec::new(),
+        });
+
+        let event = NetworkEvent::Message {
+            group,
+            token,
+            payload: &payload,
+            send_ts: flux_timing::Nanos::ZERO,
+        };
+        assert!(ch.on_event(&event));
+        assert_eq!(ch.outcomes, vec![(QueryId(1), Err(Error::TooLarge))]);
+        assert!(matches!(ch.conns[0].state, State::Dead));
+    }
+
+    #[test]
+    fn multi_packet_low_cardinality_respects_max_output_bytes() {
+        let cols = [Column { name: "s".into(), type_name: "LowCardinality(String)".into() }];
+        let mut body = Vec::new();
+        for _ in 0..64 {
+            put_string(&mut body, &[b'a'; 64]);
+        }
+        for codec in [None, Some(Codec::Lz4)] {
+            feed_over_limit(&cols, &body, 2, codec, 6000);
+        }
+    }
+
+    #[test]
+    fn mixed_fixed_and_low_cardinality_block_respects_max_output_bytes() {
+        let cols = [Column { name: "f".into(), type_name: "FixedString(64)".into() }, Column {
+            name: "s".into(),
+            type_name: "LowCardinality(String)".into(),
+        }];
+        let mut body = Vec::new();
+        for _ in 0..64 {
+            body.extend_from_slice(&[b'f'; 64]);
+            put_string(&mut body, &[b'a'; 64]);
+        }
+        for codec in [None, Some(Codec::Lz4)] {
+            feed_over_limit(&cols, &body, 1, codec, 6000);
         }
     }
 }
