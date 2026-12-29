@@ -358,3 +358,64 @@ fn broadcast_cursor_advances_without_rmw() {
     let collab = ConsumerBare::new_collaborative_test(q, "broadcast_cursor_advances_without_rmw");
     assert!(!collab.exclusive_cursor);
 }
+
+#[test]
+fn consumer_handles_types_with_invalid_bit_patterns() {
+    use super::Consumer;
+    use crate::{Seqlock, error::ReadError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum Flag {
+        Off = 1,
+        On = 2,
+    }
+
+    let bq = Queue::<bool>::new(4, QueueType::SPMC);
+    let mut bp = Producer::from(bq);
+    let mut bc = Consumer::new_broadcast_test(bq);
+    let bc_copy = bc;
+    assert!(!format!("{bc_copy:?}").is_empty());
+    assert!(!bc.consume(|_| unreachable!()));
+    assert!(!bc.consume_last(|_| unreachable!()));
+
+    bp.produce(&true);
+    let mut seen = None;
+    assert!(bc.consume(|v| seen = Some(*v)));
+    assert_eq!(seen, Some(true));
+
+    bp.produce(&false);
+    let (val, _, _) = bc.try_consume_with_epoch().unwrap();
+    assert!(!*val);
+
+    let eq = Queue::<Flag>::new(4, QueueType::SPMC);
+    let mut ep = Producer::from(eq);
+    let mut ec = Consumer::new_collaborative_test(eq, "flag_eager");
+    let mut lc = Consumer::new_collaborative_lazy_test(eq, "flag_lazy");
+    assert!(!format!("{ec:?}").is_empty());
+    assert!(!format!("{lc:?}").is_empty());
+    assert!(!ec.consume_collaborative(|_| unreachable!()));
+    assert!(!lc.consume_collaborative_lazy(|_| unreachable!()));
+
+    ep.produce(&Flag::On);
+    let mut eager_got = None;
+    assert!(ec.consume_collaborative(|v| eager_got = Some(*v)));
+    assert_eq!(eager_got, Some(Flag::On));
+
+    let mut lazy_got = None;
+    assert!(lc.consume_collaborative_lazy(|v| lazy_got = Some(*v)));
+    assert_eq!(lazy_got, Some(Flag::On));
+
+    ep.produce(&Flag::Off);
+    assert_eq!(*ec.try_consume_with_epoch_collaborative().unwrap().0, Flag::Off);
+    assert_eq!(*lc.try_consume_with_epoch_collaborative_lazy().unwrap().0, Flag::Off);
+
+    // Public `read_with_version` must reject unwritten (0) and odd versions.
+    let lock = Seqlock::new(Flag::On);
+    let mut out = Flag::Off;
+    lock.set_version_unsafe(0);
+    assert_eq!(lock.read_with_version(&mut out, 0), Err(ReadError::Empty));
+    lock.set_version_unsafe(3);
+    assert_eq!(lock.read_with_version(&mut out, 3), Err(ReadError::Empty));
+    assert_eq!(out, Flag::Off);
+}

@@ -1,6 +1,7 @@
 use std::{
     cell::UnsafeCell,
     fmt,
+    mem::MaybeUninit,
     sync::atomic::{AtomicU64, Ordering, compiler_fence},
 };
 
@@ -37,31 +38,59 @@ impl<T: Copy> Seqlock<T> {
         self.version() > 1
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn read_with_version(
         &self,
         result: &mut T,
         expected_version: u64,
     ) -> Result<(), ReadError> {
+        if expected_version < 2 || expected_version & 1 != 0 {
+            return Err(ReadError::Empty);
+        }
+        let mut tmp = MaybeUninit::uninit();
+        self.read_with_version_uninit(&mut tmp, expected_version)?;
+        // SAFETY: `expected_version` is even and >= 2, and
+        // `read_with_version_uninit` only returns `Ok` after copying `T` while
+        // the slot version remained equal to `expected_version`.
+        *result = unsafe { tmp.assume_init() };
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn read_with_version_uninit(
+        &self,
+        result: &mut MaybeUninit<T>,
+        expected_version: u64,
+    ) -> Result<(), ReadError> {
+        debug_assert!(expected_version >= 2 && expected_version & 1 == 0);
         let v1 = self.version.load(Ordering::Acquire);
         if v1 < expected_version {
             return Err(ReadError::Empty);
         }
+        if v1 > expected_version {
+            return Err(ReadError::SpedPast);
+        }
 
-        self.read_validated(result, expected_version)
+        self.read_validated_uninit(result, expected_version)
     }
 
     /// Copy the payload after the caller has already observed
     /// `version == expected_version` with `Acquire` ordering, then re-verify
     /// that `version` has not advanced.
     #[inline]
-    pub(crate) fn read_validated(
+    pub(crate) fn read_validated_uninit(
         &self,
-        result: &mut T,
+        result: &mut MaybeUninit<T>,
         expected_version: u64,
     ) -> Result<(), ReadError> {
+        debug_assert!(expected_version >= 2 && expected_version & 1 == 0);
         compiler_fence(Ordering::AcqRel);
-        *result = unsafe { *self.data.get() };
+        // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>` and
+        // do not overlap. Copying into `MaybeUninit<T>` avoids forming an
+        // invalid `T` value if the slot is overwritten mid-read.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
+        }
         compiler_fence(Ordering::AcqRel);
         let v2 = self.version.load(Ordering::Acquire);
         if v2 == expected_version { Ok(()) } else { Err(ReadError::SpedPast) }
@@ -75,26 +104,46 @@ impl<T: Copy> Seqlock<T> {
         self.read_copy()
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn read(&self, result: &mut T) -> Result<(), EmptyError> {
+        let mut tmp = MaybeUninit::uninit();
+        self.read_uninit(&mut tmp)?;
+        // SAFETY: `read_uninit` returns `Ok` only after copying `T` across an
+        // unchanged even version >= 2.
+        *result = unsafe { tmp.assume_init() };
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub(crate) fn read_uninit(&self, result: &mut MaybeUninit<T>) -> Result<(), EmptyError> {
         loop {
             let v1 = self.version.load(Ordering::Acquire);
             if v1 < 2 {
                 return Err(EmptyError::Empty);
             }
+            if v1 & 1 != 0 {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    std::arch::x86_64::_mm_pause();
+                }
+                continue;
+            }
             compiler_fence(Ordering::AcqRel);
+            // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>`
+            // and do not overlap; copying into `MaybeUninit<T>` avoids forming
+            // an invalid `T` value on overwrite.
             unsafe {
-                *result = *self.data.get();
+                std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
             }
             compiler_fence(Ordering::AcqRel);
             let v2 = self.version.load(Ordering::Acquire);
-            if v1 == v2 && v1 & 1 == 0 {
+            if v1 == v2 {
                 return Ok(());
             }
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 std::arch::x86_64::_mm_pause();
-            };
+            }
         }
     }
 
@@ -195,25 +244,41 @@ impl<T: Copy> Seqlock<T> {
 
     #[inline(never)]
     pub fn read_copy(&self) -> Result<(T, u64), ReadError> {
+        let mut result = MaybeUninit::<T>::uninit();
         loop {
             let v1 = self.version.load(Ordering::Acquire);
             if v1 < 2 {
                 return Err(ReadError::Empty);
             }
             if v1 & 1 != 0 {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    std::arch::x86_64::_mm_pause();
+                }
                 continue;
             }
             compiler_fence(Ordering::AcqRel);
-            let result = unsafe { *self.data.get() };
+            // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>`
+            // and do not overlap; copying into `MaybeUninit<T>` avoids forming
+            // an invalid `T` value on overwrite.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.data.get().cast::<MaybeUninit<T>>(),
+                    &raw mut result,
+                    1,
+                );
+            }
             compiler_fence(Ordering::AcqRel);
             let v2 = self.version.load(Ordering::Acquire);
             if v1 == v2 {
-                return Ok((result, v2));
+                // SAFETY: `v1 == v2` and `v1` is even and >= 2, so the copy
+                // completed across an unchanged published version.
+                return Ok((unsafe { result.assume_init() }, v2));
             }
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 std::arch::x86_64::_mm_pause();
-            };
+            }
         }
     }
 }
