@@ -469,9 +469,7 @@ pub struct DiskIo {
     /// first on the next poll.
     stalled: Vec<u64>,
     completions: Vec<(u64, i32)>,
-    /// Index of the next unprocessed entry in `completions`; kept on `self` so
-    /// unwinding from a completion callback leaves remaining CQEs intact for
-    /// `Drop` or a later `poll_with`.
+    /// Next unprocessed CQE index in `completions` (survives callback unwind).
     completions_cursor: usize,
     buffer_pool: Vec<Vec<u8>>,
     next_token: usize,
@@ -1319,8 +1317,6 @@ impl DiskIo {
             flux_utils::safe_panic!("disk io completion for vacant slot {slot}");
             return;
         };
-        // Keep `in_flight_count` aligned with occupied `slab` slots across any
-        // unwind (e.g. callback panic or buffer allocation failure).
         self.in_flight_count -= 1;
         // Closes are never retried: Linux releases the descriptor even when
         // `close` reports `EINTR`, so a retry could close an unrelated,
@@ -1397,9 +1393,6 @@ impl DiskIo {
             }
             InFlightOp::Close => {
                 self.finish_op(slot, file_index);
-                // Retire the file before invoking the handler so an unwinding
-                // panic in the callback cannot double-close its fd or leave a
-                // dead entry behind.
                 self.remove_file(file_index);
                 // The descriptor is released even when `close` is interrupted.
                 if result >= 0 || -result == libc::EINTR {
@@ -1482,8 +1475,6 @@ impl DiskIo {
             handler(DiskEvent::Opened { file: token });
         } else {
             let error = io::Error::from_raw_os_error(-result);
-            // Detach the file and its queued ops before invoking callbacks so
-            // an unwinding panic cannot leave queued work stranded on a dead fd.
             let mut file = self.files.swap_remove(file_index);
             flux_utils::safe_assert!(file.in_flight == 0);
             flux_utils::safe_assert!(!file.exclusive_in_flight);
@@ -1824,8 +1815,6 @@ impl DiskIo {
                 if let Some(file) = self.files.iter_mut().find(|file| file.token == entry.file) {
                     file.fd = Some(result);
                 } else {
-                    // SAFETY: `result` is a freshly opened descriptor owned by
-                    // this completion whose file entry was already retired.
                     unsafe { libc::close(result) };
                 }
             }
@@ -1850,7 +1839,6 @@ impl Drop for DiskIo {
                 self.in_flight_count -= 1;
             }
         }
-        // Drain any completions already reaped before an unwind.
         while self.completions_cursor < self.completions.len() {
             let (user_data, result) = self.completions[self.completions_cursor];
             self.completions_cursor += 1;
@@ -1886,9 +1874,8 @@ impl Drop for DiskIo {
                 }
                 Err(err) => {
                     if self.has_in_flight_caller_memory() {
-                        // Caller-owned buffers (`read_at_into` / `write_at_from`)
-                        // are still referenced by the kernel or workers;
-                        // returning or unwinding would violate their safety contract.
+                        // Caller-owned buffers are still live in the kernel/workers; abort even if
+                        // logging panics.
                         struct AbortOnDrop;
                         impl Drop for AbortOnDrop {
                             fn drop(&mut self) {
@@ -1902,8 +1889,8 @@ impl Drop for DiskIo {
                         );
                         std::process::abort();
                     }
-                    // Leak in-flight slab buffers before logging so a panicking
-                    // subscriber cannot unwind and free them.
+                    // Leak slab before logging so a panicking subscriber cannot free in-flight
+                    // buffers.
                     std::mem::forget(std::mem::take(&mut self.slab));
                     warn!(
                         ?err,
@@ -2960,7 +2947,6 @@ mod tests {
                 for _ in 0..4 {
                     disk.open(&path, OpenOptions::new().read(true)).unwrap();
                 }
-                // Dispatch and submit without polling completions, then drop.
                 disk.dispatch_pending();
                 disk.flush_submissions();
                 drop(disk);
@@ -3001,8 +2987,6 @@ mod tests {
             }
             assert_eq!(disk.completions.len(), 4);
 
-            // Panic on the first of the 4 buffered completions; Drop must drain
-            // the remaining 3 without deadlocking.
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
