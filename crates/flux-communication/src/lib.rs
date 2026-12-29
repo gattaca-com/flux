@@ -118,18 +118,25 @@ where
     let queue_name = short_typename::<T>();
     let flink_path = shmem_dir_queues_with_base(&base_dir, &app_name).join(queue_name.as_str());
 
-    let real_len = queue_len.next_power_of_two();
+    let real_len = queue_len.checked_next_power_of_two().expect("queue length overflow");
     let queue_bytes = queue::Queue::<T>::byte_size(real_len);
-    let queue_bytes_aligned = (queue_bytes + 63) & !63;
-    let dcache_cap = DCache::required_capacity(real_len, mtu).next_power_of_two();
+    let queue_bytes_aligned =
+        queue_bytes.checked_next_multiple_of(64).expect("queue byte size overflow");
+    let dcache_cap = DCache::required_capacity(real_len, mtu)
+        .checked_next_power_of_two()
+        .expect("dcache capacity overflow");
     // 64: DCache fixed prefix (reserved + cacheline pad) preceding the data slice.
-    let total = queue_bytes_aligned + 64 + dcache_cap;
+    let total = queue_bytes_aligned
+        .checked_add(64)
+        .and_then(|n| n.checked_add(dcache_cap))
+        .expect("segment byte size overflow");
     // macOS reports shm sizes rounded up to a page, so there an mtu change that
     // stays within the last page goes unnoticed.
     let segment_size = if cfg!(target_os = "linux") {
         total
     } else {
-        total.next_multiple_of(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        total.checked_next_multiple_of(page_size).expect("segment byte size overflow")
     };
 
     let (q, ptr) = queue::Flink(&flink_path).create_or_open::<T, _>(

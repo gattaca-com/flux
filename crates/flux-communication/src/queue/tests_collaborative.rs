@@ -788,3 +788,53 @@ fn collaborative_lazy_multi_lap_wrap_around() {
         },
     );
 }
+
+#[test]
+fn lazy_then_non_lazy_reads_panic_instead_of_indexing_usize_max() {
+    type Case = (&'static str, fn(&mut Consumer<usize>));
+    let q: Queue<usize> = Queue::new(8, QueueType::SPMC);
+
+    let cases: [Case; 5] = [
+        ("consume", |c| {
+            let _ = c.consume(|_| {});
+        }),
+        ("try_consume_with_epoch", |c| {
+            let _ = c.try_consume_with_epoch();
+        }),
+        ("consume_collaborative", |c| {
+            let _ = c.consume_collaborative(|_| {});
+        }),
+        ("try_consume_with_epoch_collaborative", |c| {
+            let _ = c.try_consume_with_epoch_collaborative();
+        }),
+        ("consume_last", |c| {
+            let _ = c.consume_last(|_| {});
+        }),
+    ];
+
+    for (name, call) in cases {
+        let mut c = Consumer::new(q, "lazy_mix_panic");
+        assert!(!c.consume_collaborative_lazy(|_| {}));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || call(&mut c)));
+        assert!(res.is_err(), "{name} after lazy collaborative read must panic");
+    }
+
+    // Mixing eager collaborative followed by lazy collaborative must also panic.
+    let mut eager = Consumer::new(q, "eager_then_lazy_panic");
+    assert!(!eager.consume_collaborative(|_| {}));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _ = eager.consume_collaborative_lazy(|_| {});
+    }));
+    assert!(res.is_err(), "lazy read after eager collaborative read must panic");
+
+    // Broadcast subscription followed by lazy read and `consume_last` stays valid.
+    let mut p = Producer::from(q);
+    let mut bc = Consumer::new(q, "bc_lazy_last");
+    bc.subscribe_broadcast();
+    assert!(!bc.consume_collaborative_lazy(|_| {}));
+    p.produce(&10);
+    p.produce(&20);
+    let mut got = None;
+    assert!(bc.consume_last(|v| got = Some(*v)));
+    assert_eq!(got, Some(20));
+}

@@ -426,17 +426,29 @@ pub struct InnerQueue<T> {
 }
 
 impl<T: Copy> InnerQueue<T> {
+    #[inline]
+    fn assert_alignment() {
+        assert!(
+            std::mem::align_of::<Seqlock<T>>() <= 64,
+            "queue element alignment {} exceeds 64-byte header alignment",
+            std::mem::align_of::<Seqlock<T>>()
+        );
+    }
+
     /// Allocs (unshared) memory and initializes a new queue from it.
     ///     `QueueType::MPMC` = multi producer multi consumer
     ///     `QueueType::SPMC` = single producer multi consumer
     fn new(len: usize, queue_type: QueueType) -> *const Self {
-        let real_len = len.next_power_of_two();
-        let size = size_of::<QueueHeader>() + real_len * size_of::<Seqlock<T>>();
+        let real_len = len.checked_next_power_of_two().expect("queue length overflow");
+        let size = Self::size_of(real_len);
+        let layout =
+            Layout::from_size_align(size, 64).expect("invalid queue layout").pad_to_align();
 
         unsafe {
-            let ptr = std::alloc::alloc_zeroed(
-                Layout::array::<u8>(size).unwrap().align_to(64).unwrap().pad_to_align(),
-            );
+            let ptr = std::alloc::alloc_zeroed(layout);
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
             // Why real len you may ask. The size of the fat pointer ONLY includes the
             // length of the unsized part of the struct i.e. the buffer.
             Self::from_uninitialized_ptr(ptr, real_len, queue_type, 0)
@@ -444,7 +456,17 @@ impl<T: Copy> InnerQueue<T> {
     }
 
     const fn size_of(len: usize) -> usize {
-        size_of::<QueueHeader>() + len * size_of::<Seqlock<T>>()
+        assert!(
+            std::mem::align_of::<Seqlock<T>>() <= 64,
+            "queue element alignment exceeds 64-byte header alignment"
+        );
+        let Some(buf_bytes) = len.checked_mul(size_of::<Seqlock<T>>()) else {
+            panic!("queue byte size overflow");
+        };
+        let Some(total) = size_of::<QueueHeader>().checked_add(buf_bytes) else {
+            panic!("queue byte size overflow");
+        };
+        total
     }
 
     fn from_uninitialized_ptr(
@@ -453,6 +475,8 @@ impl<T: Copy> InnerQueue<T> {
         queue_type: QueueType,
         type_hash: u64,
     ) -> *const Self {
+        Self::assert_alignment();
+        assert!(len.is_power_of_two(), "queue length must be a power of two");
         unsafe {
             let q = std::ptr::slice_from_raw_parts_mut(ptr, len) as *mut Self;
             (*q).header.init(queue_type, len, size_of::<Seqlock<T>>(), type_hash);
@@ -609,7 +633,7 @@ impl<T: Copy> InnerQueue<T> {
 
 impl<T: Copy + TypeHash> InnerQueue<T> {
     fn create_or_open_shared(shmem_file: &Path, len: usize, typ: QueueType) -> *const Self {
-        let len = len.next_power_of_two();
+        let len = len.checked_next_power_of_two().expect("queue length overflow");
         Flink(shmem_file).create_or_open::<T, _>(
             Self::size_of(len),
             |ptr, mapped_len| Self::open_initialized(ptr, mapped_len, len),
@@ -638,6 +662,7 @@ impl<T: Copy + TypeHash> InnerQueue<T> {
         mapped_len: usize,
         min_len: usize,
     ) -> Result<*const Self, QueueError> {
+        Self::assert_alignment();
         let header = QueueHeader::from_mapping(ptr, mapped_len)?;
         header.validate(mapped_len, T::TYPE_HASH, size_of::<Seqlock<T>>(), min_len)?;
         Ok(std::ptr::slice_from_raw_parts_mut(ptr, header.len()) as *const Self)
@@ -954,12 +979,14 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     fn set_broadcast_pos(&mut self, count: usize) {
+        assert!(!self.cursor.is_null(), "consumer cursor is not initialized");
         self.set_pos(count);
         unsafe { &*self.cursor }.store(count + 1, Ordering::Relaxed);
     }
 
     #[inline]
     fn acquire_specific_slot(&mut self, delta: usize) {
+        debug_assert!(!self.cursor.is_null(), "consumer cursor is not initialized");
         let cursor = unsafe { &*self.cursor };
         let prev = if self.exclusive_cursor {
             // Only this consumer writes a broadcast cursor, so a plain load + store
@@ -981,6 +1008,7 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     fn acquire_earliest_available_slot(&mut self) {
+        assert!(!self.cursor.is_null(), "consumer cursor is not initialized");
         let collaborative_cursor = unsafe { &*self.cursor };
         let delta = self
             .queue
@@ -993,12 +1021,22 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     fn recover_collaborative_lazy(&mut self) {
+        assert!(!self.cursor.is_null(), "consumer cursor is not initialized");
         if self.exclusive_cursor {
             self.acquire_earliest_available_slot();
         } else {
             let target = self.queue.count().saturating_sub(self.queue.len());
             unsafe { &*self.cursor }.fetch_max(target, Ordering::Relaxed);
         }
+    }
+
+    #[inline]
+    fn reserved(&self) -> usize {
+        assert!(
+            self.pos != usize::MAX,
+            "cannot mix lazy collaborative reads with eager or broadcast reads on the same consumer"
+        );
+        self.pos
     }
 
     /// Start where a first read would, set by [`Self::set_start`], without
@@ -1062,14 +1100,15 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     pub fn try_init_collaborative(&mut self) {
+        let _ = self.try_init_collaborative_reserved();
+    }
+
+    #[inline]
+    fn try_init_collaborative_reserved(&mut self) -> usize {
         if self.cursor.is_null() {
             self.init_collaborative();
         }
-        debug_assert_ne!(
-            self.pos,
-            usize::MAX,
-            "cannot mix lazy and eager collaborative reads on the same consumer"
-        );
+        self.reserved()
     }
 
     #[inline]
@@ -1111,7 +1150,8 @@ impl<T: Copy> ConsumerBare<T> {
     #[inline]
     pub fn try_consume(&mut self, el: &mut T) -> Result<(), ReadError> {
         self.try_init_broadcast();
-        self.queue.consume(el, self.pos, self.expected_version)?;
+        let pos = self.reserved();
+        self.queue.consume(el, pos, self.expected_version)?;
         self.acquire_next_slot();
         Ok(())
     }
@@ -1121,7 +1161,7 @@ impl<T: Copy> ConsumerBare<T> {
     #[inline]
     pub fn try_consume_with_epoch(&mut self, el: &mut T) -> Result<(usize, u64), ReadError> {
         self.try_init_broadcast();
-        let slot_pos = self.pos;
+        let slot_pos = self.reserved();
         let slot_ver = self.expected_version;
         self.queue.consume(el, slot_pos, slot_ver)?;
         self.acquire_next_slot();
@@ -1171,7 +1211,7 @@ impl<T: Copy> ConsumerBare<T> {
         if self.exclusive_cursor {
             return self.try_consume_with_epoch(el);
         }
-        debug_assert_eq!(
+        assert_eq!(
             self.pos,
             usize::MAX,
             "cannot mix eager and lazy collaborative reads on the same consumer"
@@ -1213,7 +1253,7 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     pub fn slot_version(&self, slot_pos: usize) -> u64 {
-        self.queue.load(slot_pos).version.load(Ordering::Acquire)
+        self.queue.load(slot_pos & self.mask).version.load(Ordering::Acquire)
     }
 
     /// Blocking consume
@@ -1264,8 +1304,9 @@ impl<T: Copy> ConsumerBare<T> {
     #[inline]
     fn try_consume_last(&mut self, message: &mut T) -> Result<(), EmptyError> {
         self.try_init_broadcast();
+        let pos = self.reserved();
         let last_count = self.queue.last_count();
-        if last_count < self.queue.count_at(self.pos, self.expected_version) {
+        if last_count < self.queue.count_at(pos, self.expected_version) {
             return Err(EmptyError::Empty);
         }
 
@@ -1403,12 +1444,12 @@ impl<T: 'static + Copy> Consumer<T> {
     where
         F: FnMut(&mut T),
     {
-        self.bare.try_init_collaborative();
+        let slot_pos = self.bare.try_init_collaborative_reserved();
 
         match self
             .bare
             .queue
-            .load(self.bare.pos)
+            .load(slot_pos)
             .read_with_version(&mut self.message, self.bare.expected_version)
         {
             Ok(()) => {
@@ -1459,8 +1500,7 @@ impl<T: 'static + Copy> Consumer<T> {
 
     #[inline]
     pub fn try_consume_with_epoch_collaborative(&mut self) -> Result<(&T, usize, u64), ReadError> {
-        self.bare.try_init_collaborative();
-        let slot_pos = self.bare.pos;
+        let slot_pos = self.bare.try_init_collaborative_reserved();
         let slot_ver = self.bare.expected_version;
         self.bare.queue.consume(&mut self.message, slot_pos, slot_ver)?;
         self.bare.acquire_next_slot();
@@ -1501,6 +1541,9 @@ impl<T: 'static + Copy> Consumer<T> {
         self.bare.resync()
     }
 
+    /// Advances an eager collaborative consumer to the earliest available slot.
+    /// Must not be called on a lazy collaborative consumer (use
+    /// [`Self::recover_collaborative_lazy_after_error`] instead).
     #[inline]
     pub fn recover_collaborative_after_error(&mut self) {
         self.bare.acquire_earliest_available_slot();

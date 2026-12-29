@@ -43,23 +43,46 @@ pub struct InnerSeqlockArray<T> {
     buffer: [Seqlock<T>],
 }
 impl<T: Copy> InnerSeqlockArray<T> {
+    #[inline]
+    fn assert_alignment() {
+        assert!(
+            std::mem::align_of::<Seqlock<T>>() <= 64,
+            "seqlock array element alignment {} exceeds 64-byte header alignment",
+            std::mem::align_of::<Seqlock<T>>()
+        );
+    }
+
     fn new(len: usize) -> *const Self {
         // because we don't need len to be power of 2
         let size = Self::size_of(len);
+        let layout =
+            Layout::from_size_align(size, 64).expect("invalid seqlock array layout").pad_to_align();
 
         unsafe {
-            let ptr = std::alloc::alloc_zeroed(
-                Layout::array::<u8>(size).unwrap().align_to(64).unwrap().pad_to_align(),
-            );
+            let ptr = std::alloc::alloc_zeroed(layout);
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
             Self::from_uninitialized_ptr(ptr, len)
         }
     }
 
     const fn size_of(len: usize) -> usize {
-        std::mem::size_of::<ArrayHeader>() + len * std::mem::size_of::<Seqlock<T>>()
+        assert!(
+            std::mem::align_of::<Seqlock<T>>() <= 64,
+            "seqlock array element alignment exceeds 64-byte header alignment"
+        );
+        let Some(buf_bytes) = len.checked_mul(std::mem::size_of::<Seqlock<T>>()) else {
+            panic!("seqlock array byte size overflow");
+        };
+        let Some(total) = std::mem::size_of::<ArrayHeader>().checked_add(buf_bytes) else {
+            panic!("seqlock array byte size overflow");
+        };
+        total
     }
 
     fn from_uninitialized_ptr(ptr: *mut u8, len: usize) -> *const Self {
+        Self::assert_alignment();
         unsafe {
             // why len? because the size in the fat pointer ONLY cares about the unsized
             // part of the struct i.e. the length of the buffer
@@ -74,6 +97,7 @@ impl<T: Copy> InnerSeqlockArray<T> {
 
     #[allow(dead_code)]
     fn from_initialized_ptr(ptr: *mut ArrayHeader) -> *const Self {
+        Self::assert_alignment();
         unsafe {
             let len = (*ptr).bufsize;
             // TODO @lopo: I think this is slightly wrong
@@ -81,10 +105,9 @@ impl<T: Copy> InnerSeqlockArray<T> {
         }
     }
 
-    //TODO @lopo: ErrorHandling
     #[inline]
     fn load(&self, pos: usize) -> &Seqlock<T> {
-        unsafe { self.buffer.get_unchecked(pos) }
+        &self.buffer[pos]
     }
 
     /// Use this is you are sure you are the only writer.
@@ -146,6 +169,7 @@ impl<T: Copy> InnerSeqlockArray<T> {
         shmem_flink: P,
         len: usize,
     ) -> Result<*const Self, QueueError> {
+        Self::assert_alignment();
         if let Some(p) = shmem_flink.as_ref().parent() {
             let _ = std::fs::create_dir_all(p);
         }
@@ -321,5 +345,26 @@ mod tests {
         ArrayHeader::open_shared(&path).unwrap().bufsize = 1 << 20;
         assert!(matches!(SeqlockArray::<u64>::open_shared(&path), Err(QueueError::TooSmall)));
         crate::cleanup_flink(&path).unwrap();
+    }
+
+    #[test]
+    fn seqlock_array_bounds_check_and_alignment() {
+        #[repr(C, align(128))]
+        #[derive(Clone, Copy)]
+        struct OverAligned(u64);
+
+        let arr = SeqlockArray::<u64>::new(4);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arr.write(4, &1))).is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut out = 0u64;
+                let _ = arr.read(4, &mut out);
+            }))
+            .is_err()
+        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arr.version(4))).is_err());
+        assert!(std::panic::catch_unwind(|| SeqlockArray::<OverAligned>::new(4)).is_err());
     }
 }

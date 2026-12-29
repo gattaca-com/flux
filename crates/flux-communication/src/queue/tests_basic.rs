@@ -358,3 +358,53 @@ fn broadcast_cursor_advances_without_rmw() {
     let collab = ConsumerBare::new_collaborative_test(q, "broadcast_cursor_advances_without_rmw");
     assert!(!collab.exclusive_cursor);
 }
+
+#[test]
+fn unsubscribed_recovery_panics_and_slot_version_masks() {
+    use super::Consumer;
+
+    let q = Queue::<u64>::new(4, QueueType::SPMC);
+    let mut p = Producer::from(q);
+    p.produce(&42);
+
+    let c = Consumer::new(q, "unsub_reset");
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut c = c;
+            c.reset();
+        }))
+        .is_err()
+    );
+
+    let c = Consumer::new(q, "unsub_collab");
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut c = c;
+            c.recover_collaborative_after_error();
+        }))
+        .is_err()
+    );
+
+    let c = Consumer::new(q, "unsub_lazy");
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut c = c;
+            c.recover_collaborative_lazy_after_error();
+        }))
+        .is_err()
+    );
+
+    let c = Consumer::new(q, "mask_check");
+    assert_eq!(c.slot_version(0), 2);
+    assert_eq!(c.slot_version(4), 2);
+    assert_eq!(c.slot_version(usize::MAX), c.slot_version(3));
+}
+
+#[test]
+fn queue_rejects_over_aligned_element() {
+    #[repr(C, align(128))]
+    #[derive(Clone, Copy)]
+    struct OverAligned(u64);
+
+    assert!(std::panic::catch_unwind(|| Queue::<OverAligned>::new(4, QueueType::SPMC)).is_err());
+}
