@@ -381,8 +381,6 @@ pub(crate) mod tests {
         let reader = InProcessReader::start();
         let state = Arc::clone(&reader.state);
 
-        // Drop the reader while a busy producer is actively pushing marks: Drop
-        // must abort promptly and join the background thread instead of hanging.
         let started = Arc::new(Barrier::new(2));
         let keep_producing = Arc::new(AtomicBool::new(true));
         let started_bg = Arc::clone(&started);

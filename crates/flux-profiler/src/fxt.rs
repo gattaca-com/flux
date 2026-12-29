@@ -73,9 +73,8 @@ pub(super) fn write<'a>(
         // thread idle over one dump would shift.
         let process_koid = t.id;
         let thread_koid = if t.tid != 0 { t.tid } else { t.id };
-        // 1-based 8-bit thread-table index (1..=255). Each thread's records
-        // are emitted contiguously right after its thread_record rebinds this
-        // slot, so wrapping keeps >255 threads valid in FXT.
+        // 1..=255 wraps safely because each thread's records immediately follow its
+        // rebinding.
         let index = (i % 255) as u64 + 1;
         let name = fxt.intern(t.name);
         fxt.kernel_object(OBJ_PROCESS, process_koid, name, None);
@@ -579,8 +578,6 @@ mod tests {
 
         let clocks = SocketClocks::calibrate();
 
-        // 1. Over 255 threads: indices wrap within 1..=255 without overflowing
-        //    bitfields.
         let mut names = FxHashMap::default();
         names.insert(1, "span".to_owned());
         let marks = [Mark::from_parts(1, 100, true), Mark::from_parts(1, 200, false)];
@@ -608,10 +605,8 @@ mod tests {
         assert_eq!(thread_indices.len(), 260);
         assert!(thread_indices.iter().all(|&idx| (1..=255).contains(&idx)));
 
-        // 2. Overlong UTF-8 name (>32,000 bytes with multi-byte char straddling the
-        //    boundary).
         let mut long_name = "a".repeat(super::MAX_STRING_BYTES - 1);
-        long_name.push('é'); // 2-byte UTF-8 char straddling MAX_STRING_BYTES
+        long_name.push('é');
         long_name.push_str("tail");
         let mut long_names = FxHashMap::default();
         long_names.insert(1, long_name);
@@ -637,7 +632,6 @@ mod tests {
             assert!(std::str::from_utf8(&buf_long[off + 8..off + 8 + len]).is_ok());
         }
 
-        // 3. Over 32,767 distinct strings: capped at 0x7ffe + overflow index 0x7fff.
         let mut fxt = super::Fxt::new(Vec::<u8>::new());
         for i in 0..(super::MAX_INTERNED_STRINGS + 5) {
             let idx = fxt.intern(&format!("s{i}"));

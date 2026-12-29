@@ -163,9 +163,6 @@ fn main() -> ExitCode {
         }
     }
 
-    // Drain any trailing buffered entries in already-attached rings (up to a
-    // bounded budget so an active producer cannot block shutdown indefinitely),
-    // unless we stopped specifically because `--max-mem` was reached.
     if !mem_limit_hit {
         drain_remaining(&mut reader, args.max_mem.as_u64());
     }

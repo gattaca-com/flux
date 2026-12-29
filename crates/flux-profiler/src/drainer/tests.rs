@@ -416,8 +416,6 @@ fn retained_bytes_counts_pending_open_ids_and_resolved_names() {
 
     let guard = ShmemGuard::new();
     let dir = QueueDir::new(guard.app());
-    // Create alloc ring first, then marks ring; push only marks so they accumulate
-    // in `pending`.
     let mut alloc_producer = Producer::from(dir.ring::<AllocSample>("mem-test"));
     let mut mark_producer = Producer::from(dir.ring::<Mark>("mem-test"));
     let mut drainer = EventsDrainer::new(dir, Schema::empty());
@@ -427,15 +425,12 @@ fn retained_bytes_counts_pending_open_ids_and_resolved_names() {
         mark_producer.produce(&Mark::from_parts(i, i * 10, true));
     }
     drainer.poll(&LongNameResolver);
-    // All 64 marks sit in `pending` because the alloc ring is still empty.
     let after_pending = drainer.retained_bytes();
     assert!(
         after_pending >= baseline + 64 * size_of::<Mark>(),
         "pending marks should be counted: baseline={baseline} after_pending={after_pending}"
     );
 
-    // Drain them by supplying matching alloc samples: now `open_ids` and `names`
-    // grow.
     for _ in 1..=64u64 {
         alloc_producer.produce(&AllocSample { allocated: 1, freed: 0 });
     }
