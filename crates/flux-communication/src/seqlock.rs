@@ -1,10 +1,21 @@
 use std::{
     cell::UnsafeCell,
     fmt,
+    mem::MaybeUninit,
     sync::atomic::{AtomicU64, Ordering, fence},
 };
 
 use crate::error::{EmptyError, ReadError};
+
+/// # Safety
+/// The callee may write non-`T` / torn bytes into the returned place only when
+/// it returns `Err`; the caller must not read `*val` as a valid `T` after an
+/// `Err`.
+#[inline]
+pub(crate) unsafe fn place<T: Copy>(val: &mut T) -> &mut MaybeUninit<T> {
+    // SAFETY: `MaybeUninit<T>` has the same layout as `T`; the borrow is unique.
+    unsafe { &mut *std::ptr::from_mut(val).cast::<MaybeUninit<T>>() }
+}
 
 /// A sequential lock. Use a `ArcSwap` if you want something similar in
 /// performance but for none copy types
@@ -37,10 +48,20 @@ impl<T: Copy> Seqlock<T> {
         self.version() > 1
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn read_with_version(
         &self,
         result: &mut T,
+        expected_version: u64,
+    ) -> Result<(), ReadError> {
+        // SAFETY: `result` may hold torn bytes only on `Err`; not read as `T` then.
+        self.read_with_version_uninit(unsafe { place(result) }, expected_version)
+    }
+
+    #[inline(never)]
+    pub(crate) fn read_with_version_uninit(
+        &self,
+        result: &mut MaybeUninit<T>,
         expected_version: u64,
     ) -> Result<(), ReadError> {
         let v1 = self.version.load(Ordering::Acquire);
@@ -48,19 +69,21 @@ impl<T: Copy> Seqlock<T> {
             return Err(ReadError::Empty);
         }
 
-        self.read_validated(result, expected_version)
+        self.read_validated_uninit(result, expected_version)
     }
 
     /// Copy the payload after the caller has already observed
     /// `version == expected_version` with `Acquire` ordering, then re-verify
     /// that `version` has not advanced.
     #[inline]
-    pub(crate) fn read_validated(
+    pub(crate) fn read_validated_uninit(
         &self,
-        result: &mut T,
+        result: &mut MaybeUninit<T>,
         expected_version: u64,
     ) -> Result<(), ReadError> {
-        *result = unsafe { *self.data.get() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
+        }
         fence(Ordering::Acquire);
         let v2 = self.version.load(Ordering::Relaxed);
         if v2 == expected_version { Ok(()) } else { Err(ReadError::SpedPast) }
@@ -74,19 +97,29 @@ impl<T: Copy> Seqlock<T> {
         self.read_copy()
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn read(&self, result: &mut T) -> Result<(), EmptyError> {
+        // SAFETY: `result` may hold torn bytes only on `Err`; not read as `T` then.
+        self.read_uninit(unsafe { place(result) })
+    }
+
+    #[inline(never)]
+    pub(crate) fn read_uninit(&self, result: &mut MaybeUninit<T>) -> Result<(), EmptyError> {
         loop {
             let v1 = self.version.load(Ordering::Acquire);
             if v1 < 2 {
                 return Err(EmptyError::Empty);
             }
+            if v1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
             unsafe {
-                *result = *self.data.get();
+                std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
             }
             fence(Ordering::Acquire);
             let v2 = self.version.load(Ordering::Relaxed);
-            if v1 == v2 && v1 & 1 == 0 {
+            if v1 == v2 {
                 return Ok(());
             }
             std::hint::spin_loop();
@@ -175,19 +208,27 @@ impl<T: Copy> Seqlock<T> {
 
     #[inline(never)]
     pub fn read_copy(&self) -> Result<(T, u64), ReadError> {
+        let mut result = MaybeUninit::<T>::uninit();
         loop {
             let v1 = self.version.load(Ordering::Acquire);
             if v1 < 2 {
                 return Err(ReadError::Empty);
             }
             if v1 & 1 != 0 {
+                std::hint::spin_loop();
                 continue;
             }
-            let result = unsafe { *self.data.get() };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.data.get().cast::<MaybeUninit<T>>(),
+                    &raw mut result,
+                    1,
+                );
+            }
             fence(Ordering::Acquire);
             let v2 = self.version.load(Ordering::Relaxed);
             if v1 == v2 {
-                return Ok((result, v2));
+                return Ok((unsafe { result.assume_init() }, v2));
             }
             std::hint::spin_loop();
         }

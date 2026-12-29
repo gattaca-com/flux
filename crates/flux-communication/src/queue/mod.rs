@@ -2,7 +2,7 @@ use std::{
     alloc::Layout,
     borrow::Borrow,
     collections::HashMap,
-    mem::size_of,
+    mem::{MaybeUninit, size_of},
     ops::Deref,
     path::Path,
     sync::{
@@ -510,13 +510,18 @@ impl<T: Copy> InnerQueue<T> {
     }
 
     #[inline]
-    fn consume(&self, el: &mut T, ri: usize, ri_ver: u64) -> Result<(), ReadError> {
-        self.load(ri).read_with_version(el, ri_ver)
+    fn consume_uninit(
+        &self,
+        el: &mut MaybeUninit<T>,
+        ri: usize,
+        ri_ver: u64,
+    ) -> Result<(), ReadError> {
+        self.load(ri).read_with_version_uninit(el, ri_ver)
     }
 
     #[inline]
-    fn consume_always(&self, el: &mut T, ri: usize) -> Result<(), EmptyError> {
-        self.load(ri).read(el)
+    fn consume_always_uninit(&self, el: &mut MaybeUninit<T>, ri: usize) -> Result<(), EmptyError> {
+        self.load(ri).read_uninit(el)
     }
 
     #[inline]
@@ -1110,8 +1115,14 @@ impl<T: Copy> ConsumerBare<T> {
     /// Nonblocking consume returning either Ok(()) or a `ReadError`
     #[inline]
     pub fn try_consume(&mut self, el: &mut T) -> Result<(), ReadError> {
+        // SAFETY: `el` may hold torn bytes only on `Err`; not read as `T` then.
+        self.try_consume_uninit(unsafe { crate::seqlock::place(el) })
+    }
+
+    #[inline]
+    fn try_consume_uninit(&mut self, el: &mut MaybeUninit<T>) -> Result<(), ReadError> {
         self.try_init_broadcast();
-        self.queue.consume(el, self.pos, self.expected_version)?;
+        self.queue.consume_uninit(el, self.pos, self.expected_version)?;
         self.acquire_next_slot();
         Ok(())
     }
@@ -1120,10 +1131,19 @@ impl<T: Copy> ConsumerBare<T> {
     /// consumed slot.
     #[inline]
     pub fn try_consume_with_epoch(&mut self, el: &mut T) -> Result<(usize, u64), ReadError> {
+        // SAFETY: `el` may hold torn bytes only on `Err`; not read as `T` then.
+        self.try_consume_with_epoch_uninit(unsafe { crate::seqlock::place(el) })
+    }
+
+    #[inline]
+    fn try_consume_with_epoch_uninit(
+        &mut self,
+        el: &mut MaybeUninit<T>,
+    ) -> Result<(usize, u64), ReadError> {
         self.try_init_broadcast();
         let slot_pos = self.pos;
         let slot_ver = self.expected_version;
-        self.queue.consume(el, slot_pos, slot_ver)?;
+        self.queue.consume_uninit(el, slot_pos, slot_ver)?;
         self.acquire_next_slot();
         Ok((slot_pos, slot_ver))
     }
@@ -1167,9 +1187,18 @@ impl<T: Copy> ConsumerBare<T> {
         &mut self,
         el: &mut T,
     ) -> Result<(usize, u64), ReadError> {
+        // SAFETY: `el` may hold torn bytes only on `Err`; not read as `T` then.
+        self.try_consume_with_epoch_collaborative_lazy_uninit(unsafe { crate::seqlock::place(el) })
+    }
+
+    #[inline]
+    fn try_consume_with_epoch_collaborative_lazy_uninit(
+        &mut self,
+        el: &mut MaybeUninit<T>,
+    ) -> Result<(usize, u64), ReadError> {
         self.try_init_collaborative_lazy();
         if self.exclusive_cursor {
-            return self.try_consume_with_epoch(el);
+            return self.try_consume_with_epoch_uninit(el);
         }
         debug_assert_eq!(
             self.pos,
@@ -1201,7 +1230,7 @@ impl<T: Copy> ConsumerBare<T> {
 
             match cursor.compare_exchange_weak(seq, seq + 1, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => {
-                    return match slot.read_validated(el, expected_ver) {
+                    return match slot.read_validated_uninit(el, expected_ver) {
                         Ok(()) => Ok((pos, expected_ver)),
                         Err(_) => Err(self.handle_collaborative_seqlock_overrun()),
                     };
@@ -1262,14 +1291,14 @@ impl<T: Copy> ConsumerBare<T> {
     }
 
     #[inline]
-    fn try_consume_last(&mut self, message: &mut T) -> Result<(), EmptyError> {
+    fn try_consume_last_uninit(&mut self, message: &mut MaybeUninit<T>) -> Result<(), EmptyError> {
         self.try_init_broadcast();
         let last_count = self.queue.last_count();
         if last_count < self.queue.count_at(self.pos, self.expected_version) {
             return Err(EmptyError::Empty);
         }
 
-        self.queue.consume_always(message, self.get_pos(last_count))?;
+        self.queue.consume_always_uninit(message, self.get_pos(last_count))?;
         self.set_broadcast_pos(last_count + 1);
         Ok(())
     }
@@ -1284,20 +1313,14 @@ impl<T> AsMut<Self> for ConsumerBare<T> {
 #[derive(Clone, Copy, Debug)]
 pub struct Consumer<T: 'static + Copy> {
     bare: ConsumerBare<T>,
-    message: T,
+    message: MaybeUninit<T>,
     should_log: bool,
     on_lap: Option<fn()>,
 }
 
 impl<T: 'static + Copy> Consumer<T> {
-    #[allow(clippy::uninit_assumed_init)]
     fn from_bare(bare: ConsumerBare<T>) -> Self {
-        Self {
-            bare,
-            message: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
-            should_log: true,
-            on_lap: None,
-        }
+        Self { bare, message: MaybeUninit::uninit(), should_log: true, on_lap: None }
     }
 
     pub fn new(queue: Queue<T>, label: &'static str) -> Self {
@@ -1347,9 +1370,9 @@ impl<T: 'static + Copy> Consumer<T> {
         F: FnMut(&mut T),
     {
         loop {
-            match self.bare.try_consume(&mut self.message) {
+            match self.bare.try_consume_uninit(&mut self.message) {
                 Ok(()) => {
-                    f(&mut self.message);
+                    f(unsafe { self.message.assume_init_mut() });
                     return true;
                 }
                 Err(ReadError::SpedPast) => {
@@ -1365,9 +1388,9 @@ impl<T: 'static + Copy> Consumer<T> {
     where
         F: FnMut(&mut T),
     {
-        match self.bare.try_consume_last(&mut self.message) {
+        match self.bare.try_consume_last_uninit(&mut self.message) {
             Ok(()) => {
-                f(&mut self.message);
+                f(unsafe { self.message.assume_init_mut() });
                 true
             }
             Err(EmptyError::Empty) => false,
@@ -1409,10 +1432,10 @@ impl<T: 'static + Copy> Consumer<T> {
             .bare
             .queue
             .load(self.bare.pos)
-            .read_with_version(&mut self.message, self.bare.expected_version)
+            .read_with_version_uninit(&mut self.message, self.bare.expected_version)
         {
             Ok(()) => {
-                f(&mut self.message);
+                f(unsafe { self.message.assume_init_mut() });
                 self.bare.acquire_next_slot();
                 true
             }
@@ -1434,9 +1457,9 @@ impl<T: 'static + Copy> Consumer<T> {
     where
         F: FnMut(&mut T),
     {
-        match self.bare.try_consume_collaborative_lazy(&mut self.message) {
-            Ok(()) => {
-                f(&mut self.message);
+        match self.bare.try_consume_with_epoch_collaborative_lazy_uninit(&mut self.message) {
+            Ok(_) => {
+                f(unsafe { self.message.assume_init_mut() });
                 true
             }
             Err(ReadError::Empty) => false,
@@ -1453,8 +1476,8 @@ impl<T: 'static + Copy> Consumer<T> {
     /// Consumes one message, returning `(&message, slot_pos, slot_ver)`.
     #[inline]
     pub fn try_consume_with_epoch(&mut self) -> Result<(&T, usize, u64), ReadError> {
-        let (pos, ver) = self.bare.try_consume_with_epoch(&mut self.message)?;
-        Ok((&self.message, pos, ver))
+        let (pos, ver) = self.bare.try_consume_with_epoch_uninit(&mut self.message)?;
+        Ok((unsafe { self.message.assume_init_ref() }, pos, ver))
     }
 
     #[inline]
@@ -1462,9 +1485,9 @@ impl<T: 'static + Copy> Consumer<T> {
         self.bare.try_init_collaborative();
         let slot_pos = self.bare.pos;
         let slot_ver = self.bare.expected_version;
-        self.bare.queue.consume(&mut self.message, slot_pos, slot_ver)?;
+        self.bare.queue.consume_uninit(&mut self.message, slot_pos, slot_ver)?;
         self.bare.acquire_next_slot();
-        Ok((&self.message, slot_pos, slot_ver))
+        Ok((unsafe { self.message.assume_init_ref() }, slot_pos, slot_ver))
     }
 
     /// Like [`Self::try_consume_with_epoch_collaborative`], but claims a slot
@@ -1474,8 +1497,8 @@ impl<T: 'static + Copy> Consumer<T> {
         &mut self,
     ) -> Result<(&T, usize, u64), ReadError> {
         let (slot_pos, slot_ver) =
-            self.bare.try_consume_with_epoch_collaborative_lazy(&mut self.message)?;
-        Ok((&self.message, slot_pos, slot_ver))
+            self.bare.try_consume_with_epoch_collaborative_lazy_uninit(&mut self.message)?;
+        Ok((unsafe { self.message.assume_init_ref() }, slot_pos, slot_ver))
     }
 
     #[inline]
