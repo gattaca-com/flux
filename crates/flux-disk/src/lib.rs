@@ -1283,22 +1283,23 @@ impl DiskIo {
     where
         F: for<'a> FnMut(DiskEvent<'a>),
     {
-        self.drain_buffered_completions(handler);
+        // Appends after any completions a callback unwind left unprocessed.
         self.backend.reap(&mut self.completions);
-        self.drain_buffered_completions(handler);
-    }
-
-    fn drain_buffered_completions<F>(&mut self, handler: &mut F)
-    where
-        F: for<'a> FnMut(DiskEvent<'a>),
-    {
-        while self.completions_cursor < self.completions.len() {
-            let (user_data, result) = self.completions[self.completions_cursor];
-            self.completions_cursor += 1;
+        while let Some((user_data, result)) = self.next_completion() {
             self.complete(user_data, result, handler);
         }
-        self.completions.clear();
-        self.completions_cursor = 0;
+    }
+
+    /// Advances past the next reaped completion; resets the buffer once empty.
+    #[inline]
+    fn next_completion(&mut self) -> Option<(u64, i32)> {
+        let Some(&completion) = self.completions.get(self.completions_cursor) else {
+            self.completions.clear();
+            self.completions_cursor = 0;
+            return None;
+        };
+        self.completions_cursor += 1;
+        Some(completion)
     }
 
     fn rearm_slot(&mut self, slot: usize, entry: InFlight) {
@@ -1475,11 +1476,9 @@ impl DiskIo {
             handler(DiskEvent::Opened { file: token });
         } else {
             let error = io::Error::from_raw_os_error(-result);
-            let mut file = self.files.swap_remove(file_index);
-            flux_utils::safe_assert!(file.in_flight == 0);
-            flux_utils::safe_assert!(!file.exclusive_in_flight);
-            let queued = std::mem::take(&mut file.queue);
+            let queued = std::mem::take(&mut self.files[file_index].queue);
             self.pending_count -= queued.len();
+            let file = self.remove_file(file_index);
             warn!(
                 path = %file.path.display(),
                 %error,
@@ -1764,12 +1763,12 @@ impl DiskIo {
         }
     }
 
-    fn remove_file(&mut self, file_index: usize) {
+    fn remove_file(&mut self, file_index: usize) -> File {
         let file = &self.files[file_index];
         flux_utils::safe_assert!(file.in_flight == 0);
         flux_utils::safe_assert!(!file.exclusive_in_flight);
         flux_utils::safe_assert!(file.queue.is_empty());
-        self.files.swap_remove(file_index);
+        self.files.swap_remove(file_index)
     }
 }
 
@@ -1805,27 +1804,14 @@ impl DiskIo {
             return;
         };
         self.in_flight_count -= 1;
-        match entry.op {
-            InFlightOp::Close => {
-                if let Some(file) = self.files.iter_mut().find(|file| file.token == entry.file) {
-                    file.fd = None;
-                }
-            }
-            InFlightOp::Open { .. } if result >= 0 => {
-                if let Some(file) = self.files.iter_mut().find(|file| file.token == entry.file) {
-                    file.fd = Some(result);
-                } else {
-                    unsafe { libc::close(result) };
-                }
-            }
-            _ => {}
+        let fd = match entry.op {
+            InFlightOp::Close => None,
+            InFlightOp::Open { .. } if result >= 0 => Some(result),
+            _ => return,
+        };
+        if let Some(file) = self.files.iter_mut().find(|file| file.token == entry.file) {
+            file.fd = fd;
         }
-    }
-
-    fn has_in_flight_caller_memory(&self) -> bool {
-        self.slab.iter().flatten().any(|entry| {
-            matches!(entry.op, InFlightOp::ReadInto { .. } | InFlightOp::WriteFrom { .. })
-        })
     }
 }
 
@@ -1839,26 +1825,15 @@ impl Drop for DiskIo {
                 self.in_flight_count -= 1;
             }
         }
-        while self.completions_cursor < self.completions.len() {
-            let (user_data, result) = self.completions[self.completions_cursor];
-            self.completions_cursor += 1;
-            self.drop_completion(user_data, result);
-        }
-        self.completions.clear();
-        self.completions_cursor = 0;
 
         // The kernel or a worker writes into slab-owned or caller-owned buffers,
         // so wait for every operation handed on. Regular-file operations always
         // complete; this is bounded by device latency.
         while self.in_flight_count > 0 {
             self.backend.reap(&mut self.completions);
-            while self.completions_cursor < self.completions.len() {
-                let (user_data, result) = self.completions[self.completions_cursor];
-                self.completions_cursor += 1;
+            while let Some((user_data, result)) = self.next_completion() {
                 self.drop_completion(user_data, result);
             }
-            self.completions.clear();
-            self.completions_cursor = 0;
             if self.in_flight_count == 0 {
                 break;
             }
@@ -1873,7 +1848,12 @@ impl Drop for DiskIo {
                     std::thread::yield_now();
                 }
                 Err(err) => {
-                    if self.has_in_flight_caller_memory() {
+                    if self.slab.iter().flatten().any(|entry| {
+                        matches!(
+                            entry.op,
+                            InFlightOp::ReadInto { .. } | InFlightOp::WriteFrom { .. }
+                        )
+                    }) {
                         // Caller-owned buffers are still live in the kernel/workers; abort even if
                         // logging panics.
                         struct AbortOnDrop;
