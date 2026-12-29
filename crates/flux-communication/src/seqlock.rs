@@ -9,10 +9,6 @@ use crate::error::{EmptyError, ReadError};
 
 #[inline]
 pub(crate) fn place<T: Copy>(message: &mut T) -> &mut MaybeUninit<T> {
-    // SAFETY: `MaybeUninit<T>` has identical size and alignment to `T`.
-    // Callers only pass `place` to seqlock read paths that copy raw bytes and
-    // signal an overrun via `Err`, matching `Seqlock`'s existing `&mut T`
-    // contract without staging a second copy on the stack.
     unsafe { &mut *std::ptr::from_mut(message).cast::<MaybeUninit<T>>() }
 }
 
@@ -79,9 +75,6 @@ impl<T: Copy> Seqlock<T> {
         result: &mut MaybeUninit<T>,
         expected_version: u64,
     ) -> Result<(), ReadError> {
-        // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>` and
-        // do not overlap. Copying into `MaybeUninit<T>` avoids forming an
-        // invalid `T` value if the slot is overwritten mid-read.
         unsafe {
             std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
         }
@@ -114,9 +107,6 @@ impl<T: Copy> Seqlock<T> {
                 std::hint::spin_loop();
                 continue;
             }
-            // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>`
-            // and do not overlap; copying into `MaybeUninit<T>` avoids forming
-            // an invalid `T` value on overwrite.
             unsafe {
                 std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
             }
@@ -221,9 +211,6 @@ impl<T: Copy> Seqlock<T> {
                 std::hint::spin_loop();
                 continue;
             }
-            // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>`
-            // and do not overlap; copying into `MaybeUninit<T>` avoids forming
-            // an invalid `T` value on overwrite.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.data.get().cast::<MaybeUninit<T>>(),
@@ -234,8 +221,6 @@ impl<T: Copy> Seqlock<T> {
             fence(Ordering::Acquire);
             let v2 = self.version.load(Ordering::Relaxed);
             if v1 == v2 {
-                // SAFETY: `v1 == v2` and `v1` is even and >= 2, so the copy
-                // completed across an unchanged published version.
                 return Ok((unsafe { result.assume_init() }, v2));
             }
             std::hint::spin_loop();
