@@ -102,7 +102,7 @@ impl InProcessReader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::significant_drop_tightening)] // RAII guards held to scope end
     use std::thread;
 
@@ -117,7 +117,7 @@ mod tests {
         producer::thread_producers().expect("profiler enabled").push(Mark::close(name));
     }
 
-    fn open_frames(events: &EventsDrainer, name: &str) -> usize {
+    pub(crate) fn open_frames(events: &EventsDrainer, name: &str) -> usize {
         events
             .threads()
             .flat_map(|t| t.marks.iter().filter(|m| m.is_open()))

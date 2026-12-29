@@ -9,6 +9,7 @@ mod drainer;
 mod fxt;
 mod mark;
 pub mod perf;
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 mod producer;
 mod queue_dir;
 mod reader;
@@ -24,4 +25,4 @@ pub use mark::Mark;
 pub use queue_dir::test_shmem;
 pub use queue_dir::{enable_profiler, live_apps, published_pid};
 pub use reader::{CrossProcessReader, InProcessReader};
-pub use timing::TimerGuard;
+pub use timing::{LazyGuard, TimerGuard, guard, try_or_time};

@@ -18,7 +18,7 @@ Success means the smallest complete change that solves the requested problem and
 - Tiles coordinate by message passing, never through `Mutex`-shared coordinators. Never store a `SpineAdapter` in a struct; pass the `&mut SpineAdapter` from `loop_body` down.
 - Keep core modules unconditional unless feature-gating is strongly justified.
 - `TileConfig::new` pins one core. Multi-core pinning is only for background tiles (`background_on_cores`).
-- With the `park` feature, `TileConfig::new` and `with_park()` tiles park; `background*` tiles never do. A parked tile wakes only on spine producer signals, so tiles polling sockets, disk, or timers must not park.
+- With the `park` feature, `TileConfig::new` and `with_park()` tiles park; `background*` tiles never do. A parked tile wakes on spine producer signals and, on Linux, on the fds and deadline it reports in `Tile::wait_sources`. A tile polling sockets, disk, or timers must report them there or not park.
 - Never block on DNS in a tile loop. Resolve with the non-blocking `flux-dns` `Resolver` and pass `SocketAddr`s to `Network`.
 - New code uses zero-copy `Blob`/`ByteStable` encoding, never a serde codec. The bincode types (`VersionedBlob`, `TelemetryWire`, `VersionedDeserialize`, `versioned_deserialize_vec`, `VersionedPersistable`) are legacy; keep them until downstream users migrate, then remove them and the dependency in one change.
 - `flux-gather` is a library of composable parts (`BlobShipper`, `BlobIo`, `BlobReader`, `BlobReceiver`/`BlobConsumer`), not a service. Callers own metadata and flush policy; `#[queue(gather)]` only marks queues.
@@ -27,7 +27,8 @@ Success means the smallest complete change that solves the requested problem and
 
 ## Framework pitfalls
 
-- Broadcast consumers attach at the live tail on their first read. In tests, call `subscribe_broadcast()` before producing, or earlier messages are silently skipped.
+- Broadcast consumers attach at the live tail on their first read, unless the spine (`start = "session"`), the queue (`start("session")`) or the tile (`SpineAdapter::set_start` before its first read or `subscribe_broadcast()`) selects the session start: then at the queue's count when the process opened the queue, up to half the ring back. In tests, call `subscribe_broadcast()` before producing, or earlier messages are silently skipped.
+- A collaborative group starts at count 0 unless its first reader's start is set: then at the session start (capped the same way) or the live tail. Later members never move it.
 - Broadcast cursors are shared per consumer label: consumers with the same label compete for messages. Give each independent reader a unique label.
 - Zero-sized leaves carry no payload. Take the message count from the blob header's `n_messages`, never from payload length.
 - Real S3 requires a signed `x-amz-content-sha256` header on every request, including `GET`. S3-compatible test servers do not, so they will not catch its absence.

@@ -18,6 +18,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 flux-clickhouse.workspace = true
+rcgen.workspace = true
 
 [features]
 tls = ["flux-network/tls"]

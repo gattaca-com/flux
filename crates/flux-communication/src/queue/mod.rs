@@ -2,7 +2,6 @@ use std::{
     alloc::Layout,
     borrow::Borrow,
     collections::HashMap,
-    hash::{BuildHasher, Hasher, RandomState},
     mem::size_of,
     ops::Deref,
     path::Path,
@@ -12,18 +11,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-
-#[inline(always)]
-fn likely(condition: bool) -> bool {
-    if !condition {
-        // Expose the empty body so downstream optimization can remove the marker call.
-        #[cold]
-        #[inline]
-        fn cold() {}
-        cold();
-    }
-    condition
-}
 
 #[allow(clippy::significant_drop_tightening)]
 fn broadcast_id_for(label: &str, queue: &str) -> usize {
@@ -49,6 +36,32 @@ fn current_pid() -> u32 {
     std::process::id()
 }
 
+/// Session start counts, by queue mapping address.
+fn session_starts() -> &'static Mutex<HashMap<usize, usize>> {
+    static STARTS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    STARTS.get_or_init(Default::default)
+}
+
+/// The session start, at most half the ring back from the producer's next
+/// write `count`. Half a ring of margin keeps the producer from lapping the
+/// first read; session start is for one-shot start-up messages, not a fast
+/// queue's backlog.
+fn capped_session_start(session: usize, count: usize, len: usize) -> usize {
+    session.max(count.saturating_sub(len / 2))
+}
+
+/// Where a consumer's first read starts: a broadcast consumer's own read, or
+/// the first read of a collaborative group in this process.
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub enum StartPosition {
+    /// The producer's next write.
+    Live,
+    /// The queue's count when this process opened it, at most half the ring
+    /// back from the producer's next write.
+    Session,
+}
+
 /// Try to extract a PID from a consumer group label.
 ///
 /// Labels follow the format `binary[PID].rest` — this function
@@ -63,7 +76,7 @@ fn pid_from_label(label: &str) -> Option<u32> {
 ///
 /// Uses `/proc/<pid>` on Linux which avoids requiring the `libc` crate.
 fn is_pid_alive(pid: u32) -> bool {
-    pid == current_pid() || Path::new(&format!("/proc/{pid}")).exists()
+    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 mod segment;
@@ -94,6 +107,10 @@ pub const GROUP_LABEL_LEN: usize = 64;
 #[repr(C, align(64))]
 pub struct AlignedCursor {
     pub cursor: AtomicUsize,
+    // 0 for broadcast and eager collaborative cursors (which sit 1 ahead of
+    // the oldest unread slot); 1 for lazy collaborative cursors (which point
+    // directly at the next unclaimed slot).
+    is_lazy: AtomicU8,
 }
 
 // Older layouts keep a group label length (<= 64) at the magic's offset, so
@@ -289,6 +306,19 @@ impl QueueHeader {
     }
 
     pub fn find_or_insert_group(&mut self, key: &str) -> *const AtomicUsize {
+        self.find_or_insert_group_at(key, false, |_| 0).0
+    }
+
+    /// The cursor for `key`, and its start if this call took the slot. A slot
+    /// this call takes starts at `initial(count)`, sampled under the lock; an
+    /// existing slot keeps its value. `initial` runs under the lock, so it
+    /// must only compute.
+    fn find_or_insert_group_at(
+        &mut self,
+        key: &str,
+        lazy: bool,
+        initial: impl FnOnce(usize) -> usize,
+    ) -> (*const AtomicUsize, Option<usize>) {
         let key = ArrayStr::<GROUP_LABEL_LEN>::from_str_truncate(key);
 
         self.acquire_group_lock();
@@ -296,42 +326,38 @@ impl QueueHeader {
         // 1. Exact match — reuse the existing slot
         for i in 0..MAX_GROUPS {
             if self.group_labels[i] == key {
+                if lazy {
+                    self.group_cursors[i].is_lazy.store(1, Ordering::Relaxed);
+                }
                 self.release_group_lock();
-                return &raw const self.group_cursors[i].cursor;
+                return (&raw const self.group_cursors[i].cursor, None);
             }
         }
         for i in 0..MAX_GROUPS {
             // 2. Empty slot
             if self.group_labels[i] == ArrayStr::<GROUP_LABEL_LEN>::new() {
                 self.group_labels[i] = key;
-                self.group_cursors[i].cursor.store(0, Ordering::Relaxed);
+                let start = initial(self.count.load(Ordering::Relaxed));
+                self.group_cursors[i].cursor.store(start, Ordering::Relaxed);
+                self.group_cursors[i].is_lazy.store(u8::from(lazy), Ordering::Relaxed);
                 self.release_group_lock();
-                return &raw const self.group_cursors[i].cursor;
+                return (&raw const self.group_cursors[i].cursor, Some(start));
             }
             // 3. Slot owned by a dead process — reclaim it
             if let Some(pid) = pid_from_label(self.group_labels[i].as_str()) &&
                 !is_pid_alive(pid)
             {
                 self.group_labels[i] = key;
-                self.group_cursors[i].cursor.store(0, Ordering::Relaxed);
+                let start = initial(self.count.load(Ordering::Relaxed));
+                self.group_cursors[i].cursor.store(start, Ordering::Relaxed);
+                self.group_cursors[i].is_lazy.store(u8::from(lazy), Ordering::Relaxed);
                 self.release_group_lock();
-                return &raw const self.group_cursors[i].cursor;
+                return (&raw const self.group_cursors[i].cursor, Some(start));
             }
         }
 
         self.release_group_lock();
         panic!("no group slots available (max {MAX_GROUPS} groups)");
-    }
-
-    fn remove_group(&mut self, cursor: *const AtomicUsize) {
-        self.acquire_group_lock();
-        if let Some(index) =
-            self.group_cursors.iter().position(|slot| std::ptr::eq(&raw const slot.cursor, cursor))
-        {
-            self.group_labels[index] = ArrayStr::new();
-            self.group_cursors[index].cursor.store(0, Ordering::Relaxed);
-        }
-        self.release_group_lock();
     }
 
     /// Returns all non-empty consumer group slots as `(label, cursor_value)`
@@ -377,8 +403,14 @@ impl QueueHeader {
             if !label.is_empty() &&
                 pid_from_label(self.group_labels[i].as_str()).is_none_or(is_pid_alive)
             {
-                min_cursor = min_cursor
-                    .min(self.group_cursors[i].cursor.load(Ordering::Relaxed).saturating_sub(1));
+                let slot = &self.group_cursors[i];
+                let cursor = slot.cursor.load(Ordering::Relaxed);
+                let unread_from = if slot.is_lazy.load(Ordering::Relaxed) != 0 {
+                    cursor
+                } else {
+                    cursor.saturating_sub(1)
+                };
+                min_cursor = min_cursor.min(unread_from);
             }
         }
         self.len().saturating_sub(self.count.load(Ordering::Relaxed).saturating_sub(min_cursor))
@@ -470,8 +502,8 @@ impl<T: Copy> InnerQueue<T> {
                 // The single producer owns the position so it doesn't need a locked
                 // read-modify-write.
                 let next_count = self.header.count.load(Ordering::Relaxed);
+                self.header.count.store(next_count.wrapping_add(1), Ordering::Relaxed);
                 self.load(next_count & mask).write(item);
-                self.header.count.store(next_count.wrapping_add(1), Ordering::Release);
                 next_count
             }
         }
@@ -520,20 +552,11 @@ impl<T: Copy> InnerQueue<T> {
                 let c = self.count();
                 let p = c & m;
                 let lock = self.load(p);
-                let expected = ((c >> m.count_ones()) as u64).wrapping_mul(2).wrapping_add(2);
-                match lock.version() {
-                    v if v == expected.wrapping_sub(2) => self.produce(item),
-                    v if v == expected.wrapping_sub(1) => {
-                        lock.write_unpoison(item);
-                        self.header.count.store(c.wrapping_add(1), Ordering::Release);
-                        c
-                    }
-                    v if v == expected => {
-                        // The slot committed before its producer could publish the count.
-                        self.header.count.store(c.wrapping_add(1), Ordering::Release);
-                        self.produce(item)
-                    }
-                    v => panic!("SPMC slot {p} has version {v}, expected {expected}"),
+                if lock.version() & 1 == 1 {
+                    lock.write_unpoison(item);
+                    p
+                } else {
+                    self.produce(item)
                 }
             }
         }
@@ -599,36 +622,6 @@ impl<T: Copy + TypeHash> InnerQueue<T> {
         Flink(shmem_file).open(|ptr, mapped_len| Self::open_initialized(ptr, mapped_len, 0))
     }
 
-    fn create_or_open_shared_spmc_lane(shmem_file: &Path, len: usize) -> *const Self {
-        let len = len.next_power_of_two();
-        Flink(shmem_file).create_or_open::<T, _>(
-            Self::size_of(len),
-            |ptr, mapped_len| {
-                // The directory lock excludes an initializer still writing this header.
-                if matches!(
-                    QueueHeader::from_mapping(ptr, mapped_len),
-                    Err(QueueError::UnInitialized)
-                ) {
-                    return Err(QueueError::UnInitialized);
-                }
-                Self::open_spmc_lane(ptr, mapped_len, len)
-            },
-            |ptr| Self::from_uninitialized_ptr(ptr, len, QueueType::SPMC, T::TYPE_HASH),
-        )
-    }
-
-    fn open_spmc_lane(
-        ptr: *mut u8,
-        mapped_len: usize,
-        min_len: usize,
-    ) -> Result<*const Self, QueueError> {
-        let q = Self::open_validated(ptr, mapped_len, min_len)?;
-        if !matches!(unsafe { (*q).header.queue_type }, QueueType::SPMC) {
-            return Err(QueueError::UnInitialized);
-        }
-        Ok(q)
-    }
-
     fn open_initialized(
         ptr: *mut u8,
         mapped_len: usize,
@@ -668,7 +661,7 @@ pub struct Queue<T> {
 
 impl<T: Copy> Queue<T> {
     pub fn new(len: usize, queue_type: QueueType) -> Self {
-        Self { inner: InnerQueue::new(len, queue_type) }
+        Self { inner: InnerQueue::new(len, queue_type) }.with_session_start()
     }
 
     /// Size in bytes of the queue region for `len` slots
@@ -677,7 +670,31 @@ impl<T: Copy> Queue<T> {
     }
 
     fn group_cursor(&self, key: &str) -> *const AtomicUsize {
-        unsafe { &mut *self.inner.cast_mut() }.header.find_or_insert_group(key)
+        self.group_cursor_at(key, false, |_| 0).0
+    }
+
+    fn group_cursor_at(
+        &self,
+        key: &str,
+        lazy: bool,
+        initial: impl FnOnce(usize) -> usize,
+    ) -> (*const AtomicUsize, Option<usize>) {
+        unsafe { &mut *self.inner.cast_mut() }.header.find_or_insert_group_at(key, lazy, initial)
+    }
+
+    /// Record the current count as this mapping's session start, for
+    /// [`StartPosition::Session`] consumers. Every constructor calls it.
+    pub(crate) fn mark_session_start(&self) {
+        session_starts().lock().unwrap().insert(self.inner.cast::<u8>().addr(), self.count());
+    }
+
+    fn with_session_start(self) -> Self {
+        self.mark_session_start();
+        self
+    }
+
+    fn session_start(&self) -> usize {
+        session_starts().lock().unwrap()[&self.inner.cast::<u8>().addr()]
     }
 
     /// Advance the collaborative-group cursor for `label` to the producer's
@@ -689,11 +706,10 @@ impl<T: Copy> Queue<T> {
     /// recycled, so replaying the ring would only surface stale references.
     ///
     /// MUST be called before any consumer in the group has begun consuming.
-    /// Calling it after some members have already claimed slots can race
-    /// with concurrent `acquire_next_slot` calls and silently lose any
-    /// messages the producer wrote in the fast-forward window. Typical
-    /// pattern: invoke once from the spine owner, immediately before
-    /// attaching the group's tiles.
+    /// Calling it while members are actively consuming can race with
+    /// concurrent claims and silently lose any messages the producer wrote in
+    /// the fast-forward window. Typical pattern: invoke once from the spine
+    /// owner, immediately before attaching the group's tiles.
     pub fn fast_forward_collaborative_group(&self, label: &str) {
         let key = format!("{}[{}].{}.collab", binary_name(), current_pid(), label);
         let cursor = self.group_cursor(&key);
@@ -717,36 +733,17 @@ impl<T: Copy + TypeHash> Queue<T> {
         queue_type: QueueType,
     ) -> Self {
         Self { inner: InnerQueue::create_or_open_shared(shmem_file.as_ref(), len, queue_type) }
-    }
-
-    /// Opens a persistent single-producer lane, preserving an interrupted slot
-    /// for the next producer to repair. The producer must hold exclusive lane
-    /// ownership until it stops producing. Incompatible existing segments
-    /// follow the configured mapped-queue replacement policy.
-    pub fn create_or_open_shared_spmc_lane<P: AsRef<Path>>(shmem_file: P, len: usize) -> Self {
-        Self { inner: InnerQueue::create_or_open_shared_spmc_lane(shmem_file.as_ref(), len) }
-    }
-
-    /// Attaches to a persistent SPMC lane without treating an interrupted write
-    /// as a reason to replace its mapping. Readers use slot versions to wait
-    /// for its exclusively owned producer to finish or repair the write.
-    pub fn try_open_shared_spmc_lane<P: AsRef<Path>>(shmem_file: P) -> Result<Self, QueueError> {
-        let inner = Flink(shmem_file.as_ref())
-            .open(|ptr, mapped_len| InnerQueue::<T>::open_spmc_lane(ptr, mapped_len, 0))?;
-        Ok(Self { inner })
+            .with_session_start()
     }
 
     pub fn open_shared<P: AsRef<Path>>(shmem_file: P) -> Self {
-        Self {
-            inner: InnerQueue::open_shared(shmem_file.as_ref())
-                .expect("Couldn't open shared queue, was it initialized?"),
-        }
+        Self::try_open_shared(shmem_file).expect("Couldn't open shared queue, was it initialized?")
     }
 
     /// Open an existing shared-memory queue, returning an error instead of
     /// panicking if the queue is invalid (e.g. poisoned, wrong element type).
     pub fn try_open_shared<P: AsRef<Path>>(shmem_file: P) -> Result<Self, QueueError> {
-        Ok(Self { inner: InnerQueue::open_shared(shmem_file.as_ref())? })
+        Ok(Self { inner: InnerQueue::open_shared(shmem_file.as_ref())? }.with_session_start())
     }
 
     /// Initialise a new queue at a pre-mapped pointer. The caller owns the
@@ -846,57 +843,20 @@ impl<T> AsMut<Self> for Producer<T> {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ConsumerBare<T> {
-    pos: usize,                 // 8
-    mask: usize,                // 16
-    expected_version: u64,      // 24
-    is_running: u8,             // 25
-    exclusive_cursor: bool,     // 26: cursor written only by this consumer (broadcast)
-    _pad: [u8; 6],              // 32
-    cursor: *const AtomicUsize, // 40
-    label: &'static str,        // 56 (ptr + len)
-    queue: Queue<T>,            // 64 fat ptr: (usize, pointer)
+    pos: usize,                   // 8
+    mask: usize,                  // 16
+    expected_version: u64,        // 24
+    is_running: u8,               // 25
+    exclusive_cursor: bool,       // 26: cursor written only by this consumer (broadcast)
+    start: Option<StartPosition>, // 27: None until set; see `set_start`
+    shift: u8,                    // 28: (mask + 1).trailing_zeros() as u8
+    _pad: [u8; 4],                // 32
+    cursor: *const AtomicUsize,   // 40
+    label: &'static str,          // 56 (ptr + len)
+    queue: Queue<T>,              // 72 fat ptr: (usize, pointer)
 }
 
 unsafe impl<T> Send for ConsumerBare<T> {}
-
-/// An independent broadcast reader that releases its group slot on drop.
-/// New readers subscribe at the current producer head.
-pub struct OwnedBroadcastConsumer<T: Copy> {
-    consumer: ConsumerBare<T>,
-}
-
-impl<T: Copy> OwnedBroadcastConsumer<T> {
-    pub fn new(queue: Queue<T>) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-        static INSTANCE_TOKEN: OnceLock<u64> = OnceLock::new();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let token = INSTANCE_TOKEN.get_or_init(|| RandomState::new().build_hasher().finish());
-        let mut consumer = ConsumerBare::new(queue, "");
-        // At most 55 bytes, so truncation cannot remove the token or ID.
-        consumer.cursor = queue.group_cursor(&format!("owned[{}].{token:x}.{id}", current_pid()));
-        consumer.exclusive_cursor = true;
-        consumer.set_broadcast_pos(queue.count());
-        Self { consumer }
-    }
-
-    #[inline]
-    pub fn try_consume(&mut self, item: &mut T) -> Result<(), ReadError> {
-        self.consumer.try_consume(item)
-    }
-
-    #[inline]
-    pub fn skip_to_head_after_error(&mut self) -> usize {
-        self.consumer.skip_to_head_after_error()
-    }
-}
-
-impl<T: Copy> Drop for OwnedBroadcastConsumer<T> {
-    fn drop(&mut self) {
-        unsafe { &mut *self.consumer.queue.inner.cast_mut() }
-            .header
-            .remove_group(self.consumer.cursor);
-    }
-}
 
 impl<T: Copy> ConsumerBare<T> {
     pub fn new(queue: Queue<T>, label: &'static str) -> Self {
@@ -906,7 +866,9 @@ impl<T: Copy> ConsumerBare<T> {
             expected_version: 0,
             is_running: 1,
             exclusive_cursor: false,
-            _pad: [0; 6],
+            start: None,
+            shift: (queue.header.mask + 1).trailing_zeros() as u8,
+            _pad: [0; 4],
             cursor: std::ptr::null(),
             label,
             queue,
@@ -932,6 +894,13 @@ impl<T: Copy> ConsumerBare<T> {
         s
     }
 
+    #[cfg(test)]
+    pub fn new_collaborative_lazy_test(queue: Queue<T>, label: &'static str) -> Self {
+        let mut s = Self::new(queue, label);
+        s.try_init_collaborative_lazy();
+        s
+    }
+
     #[inline]
     fn get_pos(&self, count: usize) -> usize {
         count & self.mask
@@ -942,23 +911,19 @@ impl<T: Copy> ConsumerBare<T> {
         self.exclusive_cursor = false;
     }
 
+    /// Moves this consumer to the queue's head, skipping every message it
+    /// hasn't read, and returns that count. Its broadcast cursor must exist.
     #[inline]
-    pub fn recover_after_error(&mut self) -> usize {
+    pub fn reset(&mut self) -> usize {
         let count = self.queue.count();
         self.set_broadcast_pos(count);
         count
     }
 
-    /// Resume a lapped broadcast consumer at the producer head, returning
-    /// the number of skipped records, including retained records discarded
-    /// to leave room before the producer can lap this consumer again.
+    #[deprecated(note = "renamed to `reset`")]
     #[inline]
-    pub fn skip_to_head_after_error(&mut self) -> usize {
-        self.try_init_broadcast();
-        let expected = unsafe { &*self.cursor }.load(Ordering::Relaxed).saturating_sub(1);
-        let head = self.queue.count();
-        self.set_broadcast_pos(head);
-        head.saturating_sub(expected)
+    pub fn recover_after_error(&mut self) -> usize {
+        self.reset()
     }
 
     /// If lapped: update count to continue from current position
@@ -983,7 +948,7 @@ impl<T: Copy> ConsumerBare<T> {
     #[inline]
     fn set_pos(&mut self, count: usize) {
         self.pos = self.get_pos(count);
-        let lap = count >> (self.mask + 1).trailing_zeros();
+        let lap = count >> self.shift;
         self.expected_version = (lap * 2 + 2) as u64;
     }
 
@@ -996,7 +961,7 @@ impl<T: Copy> ConsumerBare<T> {
     #[inline]
     fn acquire_specific_slot(&mut self, delta: usize) {
         let cursor = unsafe { &*self.cursor };
-        let prev = if likely(self.exclusive_cursor) {
+        let prev = if self.exclusive_cursor {
             // Only this consumer writes a broadcast cursor, so a plain load + store
             // is enough and avoids the `lock xadd` (a full barrier on x86) that
             // `fetch_add` compiles to.
@@ -1026,17 +991,36 @@ impl<T: Copy> ConsumerBare<T> {
         self.acquire_specific_slot(delta);
     }
 
-    /// Start at the current write head without consuming; repeated calls are
-    /// no-ops. Otherwise, subscription starts on the first read. Queue
-    /// overwrite still applies. For broadcast consumption only.
+    #[inline]
+    fn recover_collaborative_lazy(&mut self) {
+        if self.exclusive_cursor {
+            self.acquire_earliest_available_slot();
+        } else {
+            let target = self.queue.count().saturating_sub(self.queue.len());
+            unsafe { &*self.cursor }.fetch_max(target, Ordering::Relaxed);
+        }
+    }
+
+    /// Start where a first read would, set by [`Self::set_start`], without
+    /// consuming; repeated calls are no-ops. Otherwise, subscription starts on
+    /// the first read. Queue overwrite still applies. For broadcast
+    /// consumption only.
     #[inline]
     pub fn subscribe_broadcast(&mut self) {
         self.try_init_broadcast();
     }
 
+    /// Where the first read starts. Unset, a broadcast consumer starts
+    /// [`StartPosition::Live`] and a collaborative group at count 0. A group
+    /// takes the start of the member that reads first. No effect once
+    /// subscribed.
+    pub fn set_start(&mut self, start: StartPosition) {
+        self.start = Some(start);
+    }
+
     #[inline]
     fn try_init_broadcast(&mut self) {
-        if !likely(!self.cursor.is_null()) {
+        if self.cursor.is_null() {
             self.init_broadcast();
         }
     }
@@ -1055,8 +1039,25 @@ impl<T: Copy> ConsumerBare<T> {
         ));
         self.exclusive_cursor = true;
 
-        // Always set current producer position without restoring value from cursor
-        self.set_broadcast_pos(self.queue.count());
+        let Some(StartPosition::Session) = self.start else {
+            self.set_broadcast_pos(self.queue.count());
+            return;
+        };
+        let session = self.queue.session_start();
+        let start = capped_session_start(session, self.queue.count(), self.queue.len());
+        self.set_broadcast_pos(start);
+        self.warn_skipped(session, start);
+    }
+
+    fn warn_skipped(&self, session: usize, start: usize) {
+        if session < start {
+            tracing::warn!(
+                label = self.label,
+                queue = std::any::type_name::<T>(),
+                skipped = start - session,
+                "session backlog over half the ring"
+            );
+        }
     }
 
     #[inline]
@@ -1064,17 +1065,46 @@ impl<T: Copy> ConsumerBare<T> {
         if self.cursor.is_null() {
             self.init_collaborative();
         }
+        debug_assert_ne!(
+            self.pos,
+            usize::MAX,
+            "cannot mix lazy and eager collaborative reads on the same consumer"
+        );
+    }
+
+    #[inline]
+    fn try_init_collaborative_lazy(&mut self) {
+        if self.cursor.is_null() {
+            self.init_collaborative_cursor(true);
+        }
     }
 
     #[inline(never)]
     fn init_collaborative(&mut self) {
-        self.cursor = self.queue.group_cursor(&format!(
-            "{}[{}].{}.collab",
-            binary_name(),
-            current_pid(),
-            self.label,
-        ));
+        self.init_collaborative_cursor(false);
         self.acquire_next_slot();
+    }
+
+    #[inline(never)]
+    fn init_collaborative_cursor(&mut self, lazy: bool) {
+        // Only the member that creates the group's cursor sets where it starts,
+        // so a later member cannot move a group that is already reading.
+        let start = self.start;
+        let session = match start {
+            Some(StartPosition::Session) => self.queue.session_start(),
+            Some(StartPosition::Live) | None => 0,
+        };
+        let len = self.queue.len();
+        let key = format!("{}[{}].{}.collab", binary_name(), current_pid(), self.label);
+        let (cursor, created) = self.queue.group_cursor_at(&key, lazy, |count| match start {
+            Some(StartPosition::Live) => count,
+            Some(StartPosition::Session) => capped_session_start(session, count, len),
+            None => 0,
+        });
+        self.cursor = cursor;
+        if let (Some(StartPosition::Session), Some(first)) = (start, created) {
+            self.warn_skipped(session, first);
+        }
     }
 
     /// Nonblocking consume returning either Ok(()) or a `ReadError`
@@ -1098,6 +1128,89 @@ impl<T: Copy> ConsumerBare<T> {
         Ok((slot_pos, slot_ver))
     }
 
+    /// Nonblocking collaborative consume that claims a slot on the shared
+    /// cursor only once it is ready, avoiding head-of-line blocking when
+    /// workers run variable-duration or slow jobs.
+    #[inline]
+    pub fn try_consume_collaborative_lazy(&mut self, el: &mut T) -> Result<(), ReadError> {
+        self.try_consume_with_epoch_collaborative_lazy(el).map(|_| ())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_collaborative_sped_past(&self, cursor: &AtomicUsize, seq: usize) -> Option<usize> {
+        // Reload before treating this as a group overrun: another worker may
+        // have already claimed `seq` while we were stalled.
+        let current = cursor.load(Ordering::Relaxed);
+        if current != seq {
+            return Some(current);
+        }
+        let target = self.queue.count().saturating_sub(self.queue.len()).max(seq + 1);
+        let prev = cursor.fetch_max(target, Ordering::Relaxed);
+        if prev != seq {
+            return Some(prev.max(target));
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_collaborative_seqlock_overrun(&mut self) -> ReadError {
+        self.recover_collaborative_lazy();
+        ReadError::SpedPast
+    }
+
+    /// Like `try_consume_collaborative_lazy` but also returns
+    /// `(slot_pos, slot_version)` for the consumed slot.
+    #[inline]
+    pub fn try_consume_with_epoch_collaborative_lazy(
+        &mut self,
+        el: &mut T,
+    ) -> Result<(usize, u64), ReadError> {
+        self.try_init_collaborative_lazy();
+        if self.exclusive_cursor {
+            return self.try_consume_with_epoch(el);
+        }
+        debug_assert_eq!(
+            self.pos,
+            usize::MAX,
+            "cannot mix eager and lazy collaborative reads on the same consumer"
+        );
+        let cursor = unsafe { &*self.cursor };
+        let mask = self.mask;
+        let shift = self.shift;
+        let mut seq = cursor.load(Ordering::Relaxed);
+
+        loop {
+            let pos = seq & mask;
+            let expected_ver = ((seq >> shift) * 2 + 2) as u64;
+            let slot = self.queue.load(pos);
+            let ver = slot.version.load(Ordering::Acquire);
+
+            if ver < expected_ver {
+                return Err(ReadError::Empty);
+            }
+
+            if ver > expected_ver {
+                if let Some(next_seq) = self.handle_collaborative_sped_past(cursor, seq) {
+                    seq = next_seq;
+                    continue;
+                }
+                return Err(ReadError::SpedPast);
+            }
+
+            match cursor.compare_exchange_weak(seq, seq + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    return match slot.read_validated(el, expected_ver) {
+                        Ok(()) => Ok((pos, expected_ver)),
+                        Err(_) => Err(self.handle_collaborative_seqlock_overrun()),
+                    };
+                }
+                Err(actual) => seq = actual,
+            }
+        }
+    }
+
     #[inline]
     pub fn slot_version(&self, slot_pos: usize) -> u64 {
         self.queue.load(slot_pos).version.load(Ordering::Acquire)
@@ -1118,7 +1231,7 @@ impl<T: Copy> ConsumerBare<T> {
                     };
                 }
                 Err(ReadError::SpedPast) => {
-                    self.recover_after_error();
+                    self.reset();
                 }
             }
         }
@@ -1134,8 +1247,10 @@ impl<T: Copy> ConsumerBare<T> {
             (*consumer_ptr).pos = usize::MAX;
             (*consumer_ptr).expected_version = 0;
             (*consumer_ptr).mask = queue.header.mask;
+            (*consumer_ptr).shift = (queue.header.mask + 1).trailing_zeros() as u8;
             (*consumer_ptr).cursor = std::ptr::null();
             (*consumer_ptr).exclusive_cursor = false;
+            (*consumer_ptr).start = None;
             (*consumer_ptr).label = label;
             (*consumer_ptr).queue = queue;
         }
@@ -1171,6 +1286,7 @@ pub struct Consumer<T: 'static + Copy> {
     bare: ConsumerBare<T>,
     message: T,
     should_log: bool,
+    on_lap: Option<fn()>,
 }
 
 impl<T: 'static + Copy> Consumer<T> {
@@ -1180,6 +1296,7 @@ impl<T: 'static + Copy> Consumer<T> {
             bare,
             message: unsafe { std::mem::MaybeUninit::uninit().assume_init() },
             should_log: true,
+            on_lap: None,
         }
     }
 
@@ -1197,13 +1314,32 @@ impl<T: 'static + Copy> Consumer<T> {
         Self::from_bare(ConsumerBare::new_collaborative_test(queue, label))
     }
 
+    #[cfg(test)]
+    pub fn new_collaborative_lazy_test(queue: Queue<T>, label: &'static str) -> Self {
+        Self::from_bare(ConsumerBare::new_collaborative_lazy_test(queue, label))
+    }
+
     /// Subscribe without consuming; see [`ConsumerBare::subscribe_broadcast`].
     #[inline]
     pub fn subscribe_broadcast(&mut self) {
         self.bare.subscribe_broadcast();
     }
 
-    /// Maybe consume one message in a queue with error recovery and logging,
+    /// See [`ConsumerBare::set_start`].
+    pub fn set_start(&mut self, start: StartPosition) {
+        self.bare.set_start(start);
+    }
+
+    /// Replaces the default diagnostic when `consume`,
+    /// `consume_collaborative`, or `consume_collaborative_lazy` encounters
+    /// [`ReadError::SpedPast`]. The callback runs once per recovery, even with
+    /// logging disabled. Reads that return the error to the caller leave
+    /// reporting and recovery to the caller.
+    pub fn set_on_lap(&mut self, on_lap: fn()) {
+        self.on_lap = Some(on_lap);
+    }
+
+    /// Maybe consume one message in a queue with error recovery,
     /// and return whether one was read
     #[inline]
     pub fn consume<F>(&mut self, mut f: F) -> bool
@@ -1217,7 +1353,7 @@ impl<T: 'static + Copy> Consumer<T> {
                     return true;
                 }
                 Err(ReadError::SpedPast) => {
-                    self.log_and_recover();
+                    self.recover_broadcast();
                 }
                 Err(ReadError::Empty) => return false,
             }
@@ -1239,15 +1375,27 @@ impl<T: 'static + Copy> Consumer<T> {
     }
 
     #[inline(never)]
-    fn log_and_recover(&mut self) {
-        if self.should_log {
+    fn recover_broadcast(&mut self) {
+        if let Some(on_lap) = self.on_lap {
+            on_lap();
+        } else if self.should_log {
             safe_panic!(
                 "Consumer<{}> got sped past. Lost {} messages",
                 std::any::type_name::<T>(),
                 self.bare.queue.len()
             );
         }
-        self.bare.recover_after_error();
+        self.bare.reset();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_collaborative_lap(&self) {
+        if let Some(on_lap) = self.on_lap {
+            on_lap();
+        } else if self.should_log {
+            safe_panic!("Consumer<{}> collaborative got sped past.", std::any::type_name::<T>());
+        }
     }
 
     #[inline]
@@ -1270,13 +1418,33 @@ impl<T: 'static + Copy> Consumer<T> {
             }
             Err(ReadError::Empty) => false,
             Err(ReadError::SpedPast) => {
-                if self.should_log {
-                    safe_panic!(
-                        "Consumer<{}> collaborative got sped past.",
-                        std::any::type_name::<T>()
-                    );
-                }
+                self.report_collaborative_lap();
                 self.bare.acquire_earliest_available_slot();
+                false
+            }
+        }
+    }
+
+    /// Like [`Self::consume_collaborative`], but claims a slot on the shared
+    /// cursor only once it is ready instead of pre-claiming future slots.
+    /// Do not mix eager and lazy collaborative reads on the same consumer or
+    /// group.
+    #[inline]
+    pub fn consume_collaborative_lazy<F>(&mut self, mut f: F) -> bool
+    where
+        F: FnMut(&mut T),
+    {
+        match self.bare.try_consume_collaborative_lazy(&mut self.message) {
+            Ok(()) => {
+                f(&mut self.message);
+                true
+            }
+            Err(ReadError::Empty) => false,
+            Err(ReadError::SpedPast) => {
+                self.report_collaborative_lap();
+                if self.bare.exclusive_cursor {
+                    self.bare.acquire_earliest_available_slot();
+                }
                 false
             }
         }
@@ -1299,14 +1467,32 @@ impl<T: 'static + Copy> Consumer<T> {
         Ok((&self.message, slot_pos, slot_ver))
     }
 
+    /// Like [`Self::try_consume_with_epoch_collaborative`], but claims a slot
+    /// only once it is ready instead of pre-claiming future slots.
+    #[inline]
+    pub fn try_consume_with_epoch_collaborative_lazy(
+        &mut self,
+    ) -> Result<(&T, usize, u64), ReadError> {
+        let (slot_pos, slot_ver) =
+            self.bare.try_consume_with_epoch_collaborative_lazy(&mut self.message)?;
+        Ok((&self.message, slot_pos, slot_ver))
+    }
+
     #[inline]
     pub fn slot_version(&self, slot_pos: usize) -> u64 {
         self.bare.slot_version(slot_pos)
     }
 
+    /// See [`ConsumerBare::reset`].
+    #[inline]
+    pub fn reset(&mut self) {
+        self.bare.reset();
+    }
+
+    #[deprecated(note = "renamed to `reset`")]
     #[inline]
     pub fn recover_after_error(&mut self) {
-        self.bare.recover_after_error();
+        self.reset();
     }
 
     /// See [`ConsumerBare::resync`].
@@ -1318,6 +1504,11 @@ impl<T: 'static + Copy> Consumer<T> {
     #[inline]
     pub fn recover_collaborative_after_error(&mut self) {
         self.bare.acquire_earliest_available_slot();
+    }
+
+    #[inline]
+    pub fn recover_collaborative_lazy_after_error(&mut self) {
+        self.bare.recover_collaborative_lazy();
     }
 
     #[inline]

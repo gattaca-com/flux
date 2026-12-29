@@ -2,9 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     QueueError, ReadError,
-    queue::{
-        ConsumerBare, MAX_GROUPS, OwnedBroadcastConsumer, Producer, Queue, QueueHeader, QueueType,
-    },
+    queue::{ConsumerBare, Producer, Queue, QueueHeader, QueueType, StartPosition},
 };
 
 #[test]
@@ -40,50 +38,6 @@ fn basic() {
         }
 
         assert!(matches!(c.try_consume(&mut m), Err(ReadError::SpedPast)));
-    }
-}
-
-#[test]
-fn broadcast_recovers_at_head_with_exact_gap() {
-    let q = Queue::new(4, QueueType::SPMC);
-    let mut producer = Producer::from(q);
-    let mut consumer = ConsumerBare::new_broadcast_test(q);
-
-    for value in 0..6 {
-        producer.produce(&value);
-    }
-
-    let mut value = 0;
-    assert_eq!(consumer.try_consume(&mut value), Err(ReadError::SpedPast));
-    assert_eq!(consumer.skip_to_head_after_error(), 6);
-    assert_eq!(consumer.try_consume(&mut value), Err(ReadError::Empty));
-    for expected in 6..1006 {
-        producer.produce(&expected);
-        assert_eq!(consumer.try_consume(&mut value), Ok(()));
-        assert_eq!(value, expected);
-    }
-}
-
-#[test]
-fn owned_broadcast_readers_reuse_slots_and_start_at_head() {
-    let queue = Queue::new(4, QueueType::SPMC);
-    let mut producer = Producer::from(queue);
-    let mut persistent = OwnedBroadcastConsumer::new(queue);
-    let mut value = 0;
-
-    for round in 0..=MAX_GROUPS {
-        let before = round * 2;
-        producer.produce(&before);
-        let mut replacement = OwnedBroadcastConsumer::new(queue);
-        assert_eq!(replacement.try_consume(&mut value), Err(ReadError::Empty));
-
-        producer.produce(&(before + 1));
-        replacement.try_consume(&mut value).unwrap();
-        assert_eq!(value, before + 1);
-        persistent.try_consume(&mut value).unwrap();
-        assert_eq!(value, before);
-        persistent.try_consume(&mut value).unwrap();
-        assert_eq!(value, before + 1);
     }
 }
 
@@ -329,6 +283,9 @@ fn explicit_subscription_preserves_messages_before_first_read() {
         let mut p = Producer::from(q);
         let mut subscribed = ConsumerBare::new(q, "explicit");
         let mut lazy = ConsumerBare::new(q, "lazy");
+        p.produce(&0u64);
+        let mut session = ConsumerBare::new(q, "session");
+        session.set_start(StartPosition::Session);
         p.produce(&1u64);
         subscribed.subscribe_broadcast();
         p.produce(&2);
@@ -343,12 +300,43 @@ fn explicit_subscription_preserves_messages_before_first_read() {
         assert_eq!(msg, 3);
         lazy.try_consume(&mut msg).unwrap();
         assert_eq!(msg, 3);
+        for expected in 0..=3 {
+            session.try_consume(&mut msg).unwrap();
+            assert_eq!(msg, expected);
+        }
         assert_eq!(subscribed.try_consume(&mut msg), Err(ReadError::Empty));
         for value in 0..32 {
             p.produce(&value);
         }
         assert_eq!(subscribed.try_consume(&mut msg), Err(ReadError::SpedPast));
+        let mut late = ConsumerBare::new(q, "late");
+        late.set_start(StartPosition::Session);
+        late.try_consume(&mut msg).unwrap();
+        assert_eq!(msg, 24);
     }
+}
+
+#[test]
+fn shared_queue_records_session_start_at_open() {
+    let path = std::path::Path::new("/dev/shm/flux_session_start_test");
+    let _ = std::fs::remove_file(path);
+    let created = Queue::create_or_open_shared(path, 16, QueueType::SPMC);
+    let mut p = Producer::from(created);
+    p.produce(&1u64);
+    let opened = Queue::<u64>::open_shared(path);
+    p.produce(&2);
+    let mut msg = 0;
+    let mut from_created = ConsumerBare::new(created, "created");
+    from_created.set_start(StartPosition::Session);
+    for expected in 1..=2 {
+        from_created.try_consume(&mut msg).unwrap();
+        assert_eq!(msg, expected);
+    }
+    let mut from_opened = ConsumerBare::new(opened, "opened");
+    from_opened.set_start(StartPosition::Session);
+    from_opened.try_consume(&mut msg).unwrap();
+    assert_eq!(msg, 2);
+    let _ = crate::cleanup::cleanup_flink(path);
 }
 
 #[test]
@@ -369,40 +357,4 @@ fn broadcast_cursor_advances_without_rmw() {
 
     let collab = ConsumerBare::new_collaborative_test(q, "broadcast_cursor_advances_without_rmw");
     assert!(!collab.exclusive_cursor);
-}
-
-#[test]
-fn spmc_lane_takeover_preserves_reader_progress() {
-    let tmp = tempfile::tempdir().unwrap();
-    for version in 2..=4 {
-        let file = tmp.path().join(format!("lane-{version}"));
-        let queue = Queue::<u64>::create_or_open_shared_spmc_lane(&file, 4);
-        let mut producer = Producer::from(queue);
-        for value in 0..5 {
-            producer.produce(&value);
-        }
-        let mut reader = ConsumerBare::new_broadcast_test(queue);
-        let slot = queue.load(1);
-        slot.write(&55);
-        slot.set_version_unsafe(version);
-
-        let reopened = Queue::<u64>::create_or_open_shared_spmc_lane(&file, 4);
-        Queue::<u64>::try_open_shared_spmc_lane(&file).unwrap();
-        let mut replacement = Producer::from(reopened);
-        let adopted = version == 4;
-        assert_eq!(replacement.produce(&99), if adopted { 6 } else { 5 });
-        assert_eq!(reopened.count(), if adopted { 7 } else { 6 });
-        let mut value = 0;
-        if adopted {
-            reader.try_consume(&mut value).unwrap();
-            assert_eq!(value, 55);
-        }
-        reader.try_consume(&mut value).unwrap();
-        assert_eq!(value, 99);
-        assert_eq!(reader.try_consume(&mut value), Err(ReadError::Empty));
-        replacement.produce(&100);
-        reader.try_consume(&mut value).unwrap();
-        assert_eq!(value, 100);
-        crate::cleanup_flink(&file).unwrap();
-    }
 }

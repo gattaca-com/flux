@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::cell::Cell;
 
 use flux_communication::queue::Producer;
 use flux_utils::get_tid;
@@ -10,7 +10,10 @@ use super::perf::{PerfSample, read};
 use super::{mark::Mark, queue_dir::QUEUE_DIR};
 
 thread_local! {
-    static PRODUCERS: OnceLock<Producers> = const { OnceLock::new() };
+    // Copy cell with no TLS destructor: a guard stored in another thread-local
+    // may drop after other TLS destructors have run, and the leaked Producers
+    // stays valid for process lifetime alongside its shmem rings.
+    static PRODUCERS: Cell<Option<&'static Producers>> = const { Cell::new(None) };
 }
 
 pub(crate) struct Producers {
@@ -55,8 +58,12 @@ fn thread_token() -> String {
 #[inline]
 pub(crate) fn thread_producers() -> Option<&'static Producers> {
     QUEUE_DIR.get()?;
-    PRODUCERS.with(|cell| {
-        let producers = cell.get_or_init(Producers::for_current_thread);
-        Some(unsafe { &*std::ptr::from_ref(producers) })
-    })
+    PRODUCERS.with(|cell| Some(cell.get().unwrap_or_else(|| init_thread_producers(cell))))
+}
+
+#[cold]
+fn init_thread_producers(cell: &Cell<Option<&'static Producers>>) -> &'static Producers {
+    let producers = Box::leak(Box::new(Producers::for_current_thread()));
+    cell.set(Some(producers));
+    producers
 }

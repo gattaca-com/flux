@@ -3,9 +3,11 @@
 //! A [`Session`] wraps one rustls connection. The transport hands it socket
 //! bytes to decrypt, plaintext to encrypt, and flushes whatever the session
 //! wants to send. Clients verify against the Mozilla roots by default; servers
-//! use the caller's [`ServerConfig`]. The crypto provider is explicit (ring)
-//! and never installed process-wide, so a host using another provider is
-//! unaffected.
+//! use the caller's [`ServerConfig`]. Flux's own configs name the aws-lc-rs
+//! provider and never install one process-wide. The `tls` feature enables
+//! rustls's `aws-lc-rs` feature, so a host that also enables `ring` has two
+//! providers and must install a process default before calling a
+//! provider-less builder such as `ClientConfig::builder()`.
 //!
 //! Without the `tls` feature `Session` is uninhabited: the transport keeps
 //! its `Option<Session>` fields, they are always `None`, and no TLS
@@ -36,17 +38,17 @@ mod enabled {
         ClientConnection, Connection, RootCertStore, ServerConnection, pki_types::ServerName,
     };
 
-    /// The shared default: Mozilla roots over the ring provider.
+    /// The shared default: Mozilla roots over the aws-lc-rs provider.
     fn default_config() -> Arc<ClientConfig> {
         static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
         CONFIG
             .get_or_init(|| {
                 let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
                 Arc::new(
                     ClientConfig::builder_with_provider(provider)
                         .with_safe_default_protocol_versions()
-                        .expect("ring supports standard TLS")
+                        .expect("aws-lc-rs supports standard TLS")
                         .with_root_certificates(roots)
                         .with_no_client_auth(),
                 )
