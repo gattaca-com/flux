@@ -749,18 +749,9 @@ mod tests {
     use super::*;
     use crate::native::{Column, compress_block};
 
-    fn low_cardinality_data_packet(rows: usize, value: &[u8], codec: Option<Codec>) -> Vec<u8> {
-        let mut body = Vec::new();
-        for _ in 0..rows {
-            put_string(&mut body, value);
-        }
+    fn data_packet(columns: &[Column], body: &[u8], codec: Option<Codec>) -> Vec<u8> {
         let mut raw = Vec::new();
-        Output::write_rowbinary(
-            &[Column { name: "s".into(), type_name: "LowCardinality(String)".into() }],
-            &body,
-            &mut raw,
-        )
-        .unwrap();
+        Output::write_rowbinary(columns, body, &mut raw).unwrap();
         let mut packet = Vec::new();
         put_uvarint(&mut packet, SERVER_DATA);
         put_string(&mut packet, b"");
@@ -772,112 +763,66 @@ mod tests {
         packet
     }
 
+    fn feed_over_limit(payload: &[u8], codec: Option<Codec>, limit: usize) {
+        let mut net = flux_network::Network::default();
+        let group = net.add_group(TcpGroupConfig::default());
+        let token = Token(1);
+        let mut ch = ClickHouse::new(SocketAddr::from(([127, 0, 0, 1], 9000)), 1)
+            .with_max_output_bytes(limit);
+        ch.group = Some(group);
+        ch.conns.push(Conn {
+            token,
+            state: State::Busy(InFlight {
+                id: QueryId(1),
+                data: None,
+                output: Output::default(),
+                bytes: 0,
+                codec,
+                started: Instant::now(),
+            }),
+            rx: Vec::new(),
+            rx_start: 0,
+            data_resume: None,
+            outbox: Vec::new(),
+        });
+
+        let event =
+            NetworkEvent::Message { group, token, payload, send_ts: flux_timing::Nanos::ZERO };
+        assert!(ch.on_event(&event));
+        assert_eq!(ch.outcomes, vec![(QueryId(1), Err(Error::TooLarge))]);
+        assert!(matches!(ch.conns[0].state, State::Dead));
+    }
+
     #[test]
     fn multi_packet_low_cardinality_respects_max_output_bytes() {
+        let cols = [Column { name: "s".into(), type_name: "LowCardinality(String)".into() }];
+        let mut body = Vec::new();
+        for _ in 0..64 {
+            put_string(&mut body, &[b'a'; 64]);
+        }
         for codec in [None, Some(Codec::Lz4)] {
-            // Each packet expands to 64 * (1 + 64) = 4160 bytes while staying tiny on the
-            // wire.
-            let packet = low_cardinality_data_packet(64, &[b'a'; 64], codec);
+            let packet = data_packet(&cols, &body, codec);
             assert!(packet.len() < 512);
-
-            let mut net = flux_network::Network::default();
-            let group = net.add_group(TcpGroupConfig::default());
-            let token = Token(1);
-            let mut ch = ClickHouse::new(SocketAddr::from(([127, 0, 0, 1], 9000)), 1)
-                .with_max_output_bytes(6000);
-            ch.group = Some(group);
-            ch.conns.push(Conn {
-                token,
-                state: State::Busy(InFlight {
-                    id: QueryId(1),
-                    data: None,
-                    output: Output::default(),
-                    bytes: 0,
-                    codec,
-                    started: Instant::now(),
-                }),
-                rx: Vec::new(),
-                rx_start: 0,
-                data_resume: None,
-                outbox: Vec::new(),
-            });
-
-            // Deliver two packets back-to-back through `on_event`: total wire size is
-            // under 1 KiB, but decoded expansion (2 * 4160 = 8320) exceeds 6000.
             let mut combined = packet.clone();
             combined.extend_from_slice(&packet);
-            let event = NetworkEvent::Message {
-                group,
-                token,
-                payload: &combined,
-                send_ts: flux_timing::Nanos::ZERO,
-            };
-            assert!(ch.on_event(&event));
-            assert_eq!(ch.outcomes, vec![(QueryId(1), Err(Error::TooLarge))]);
-            assert!(matches!(ch.conns[0].state, State::Dead));
+            feed_over_limit(&combined, codec, 6000);
         }
     }
 
     #[test]
     fn mixed_fixed_and_low_cardinality_block_respects_max_output_bytes() {
+        let cols = [Column { name: "f".into(), type_name: "FixedString(64)".into() }, Column {
+            name: "s".into(),
+            type_name: "LowCardinality(String)".into(),
+        }];
+        let mut body = Vec::new();
+        for _ in 0..64 {
+            body.extend_from_slice(&[b'f'; 64]);
+            put_string(&mut body, &[b'a'; 64]);
+        }
         for codec in [None, Some(Codec::Lz4)] {
-            // 64 rows of FixedString(64) (4096 B) + LowCardinality(String) repeating
-            // a 64-byte string (4160 B expanded) exceeds a 6000-byte limit.
-            let mut body = Vec::new();
-            for _ in 0..64 {
-                body.extend_from_slice(&[b'f'; 64]);
-                put_string(&mut body, &[b'a'; 64]);
-            }
-            let mut raw = Vec::new();
-            Output::write_rowbinary(
-                &[Column { name: "f".into(), type_name: "FixedString(64)".into() }, Column {
-                    name: "s".into(),
-                    type_name: "LowCardinality(String)".into(),
-                }],
-                &body,
-                &mut raw,
-            )
-            .unwrap();
-            let mut packet = Vec::new();
-            put_uvarint(&mut packet, SERVER_DATA);
-            put_string(&mut packet, b"");
-            if let Some(codec) = codec {
-                packet.extend_from_slice(&compress_block(&raw, codec));
-            } else {
-                packet.extend_from_slice(&raw);
-            }
-
-            let mut net = flux_network::Network::default();
-            let group = net.add_group(TcpGroupConfig::default());
-            let token = Token(1);
-            let mut ch = ClickHouse::new(SocketAddr::from(([127, 0, 0, 1], 9000)), 1)
-                .with_max_output_bytes(6000);
-            ch.group = Some(group);
-            ch.conns.push(Conn {
-                token,
-                state: State::Busy(InFlight {
-                    id: QueryId(1),
-                    data: None,
-                    output: Output::default(),
-                    bytes: 0,
-                    codec,
-                    started: Instant::now(),
-                }),
-                rx: Vec::new(),
-                rx_start: 0,
-                data_resume: None,
-                outbox: Vec::new(),
-            });
-
-            let event = NetworkEvent::Message {
-                group,
-                token,
-                payload: &packet,
-                send_ts: flux_timing::Nanos::ZERO,
-            };
-            assert!(ch.on_event(&event));
-            assert_eq!(ch.outcomes, vec![(QueryId(1), Err(Error::TooLarge))]);
-            assert!(matches!(ch.conns[0].state, State::Dead));
+            let packet = data_packet(&cols, &body, codec);
+            feed_over_limit(&packet, codec, 6000);
         }
     }
 }

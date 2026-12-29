@@ -956,17 +956,14 @@ mod tests {
 
     #[test]
     fn nullable_non_canonical_null_flags_decode_as_none() {
-        // Nullable(UInt8): flag 2 is non-zero -> NULL (not Some([])).
         let (out, invalid) = decode(&block(1, 2, "Nullable(UInt8)", &[0, 2, 7, 9]));
         assert_eq!(invalid, None);
         assert_eq!(out.unwrap().rows, vec![vec![Some(vec![7])], vec![None]]);
 
-        // Nested Nullable(Nullable(UInt8)) with outer flag 2 must not panic.
         let (out, invalid) = decode(&block(1, 1, "Nullable(Nullable(UInt8))", &[2, 0, 5]));
         assert_eq!(invalid, None);
         assert_eq!(out.unwrap().rows, vec![vec![None]]);
 
-        // Nullable(String): flag 0 + empty string -> Some(b""), flag 1 and 2 -> None.
         let (out, invalid) = decode(&block(1, 3, "Nullable(String)", &[0, 1, 2, 0, 0, 0]));
         assert_eq!(invalid, None);
         assert_eq!(out.unwrap().rows, vec![vec![Some(Vec::new())], vec![None], vec![None]]);
@@ -997,8 +994,6 @@ mod tests {
             );
         }
 
-        // Row 1: 1-element Array(UInt8) ([1, 42]); Row 2: count = u64::MAX (overflows
-        // len).
         let cols = [Column { name: "a".into(), type_name: "Array(UInt8)".into() }];
         let mut body = vec![1, 42];
         put_uvarint(&mut body, u64::MAX);
