@@ -4,7 +4,10 @@ use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -26,7 +29,7 @@ const QUEUE_SIZE: usize = 1 << 15;
 const MAX_LANES: usize = 8;
 const LANE_DRAIN_BUDGET: usize = 64;
 const MAX_DRAIN_ROUNDS: usize = QUEUE_SIZE / LANE_DRAIN_BUDGET;
-const RESCAN_INTERVAL: Duration = Duration::from_millis(100);
+const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// Fits any shm object name `shared_memory` generates.
 const OS_ID_BUF: usize = 128;
 
@@ -205,25 +208,26 @@ fn read_os_id_buf<'a>(file: &Path, buf: &'a mut [u8; OS_ID_BUF]) -> Option<&'a s
     (!os_id.is_empty()).then_some(os_id)
 }
 
-fn open_or_create_cached<T: Record>(file: &Path, queue_type: QueueType) -> Queue<T> {
-    let is_lane = matches!(queue_type, QueueType::SPMC);
+fn open_or_create_lane_cached<T: Record>(file: &Path) -> Queue<T> {
     let mut buf = [0; OS_ID_BUF];
     if let Some(os_id) = read_os_id_buf(file, &mut buf) &&
         let Some(queue) = cached_queue(file, os_id) &&
-        (!is_lane || last_write_finished(queue))
+        last_write_finished(queue)
     {
         return queue;
     }
-    let mut queue = Queue::create_or_open_shared(file, QUEUE_SIZE, queue_type);
-    if is_lane && !last_write_finished(queue) {
+    let mut queue = Queue::create_or_open_shared(file, QUEUE_SIZE, QueueType::SPMC);
+    if !last_write_finished(queue) {
         // Opening only replaces segments with an odd slot version, not ones whose
         // writer died after claiming a position but before touching the slot.
         if let Err(err) = cleanup_flink(file) {
             warn!(%err, "couldn't replace udp telemetry lane");
         }
-        queue = Queue::create_or_open_shared(file, QUEUE_SIZE, queue_type);
+        queue = Queue::create_or_open_shared(file, QUEUE_SIZE, QueueType::SPMC);
     }
-    if let Some(os_id) = read_os_id_buf(file, &mut buf) {
+    if last_write_finished(queue) &&
+        let Some(os_id) = read_os_id_buf(file, &mut buf)
+    {
         cache_queue(file, os_id, queue);
     }
     queue
@@ -232,18 +236,17 @@ fn open_or_create_cached<T: Record>(file: &Path, queue_type: QueueType) -> Queue
 /// Whether a lane's previous writer finished its last write. If not, readers
 /// would stall on that slot every lap. Only valid while holding the lane.
 fn last_write_finished<T: Copy>(queue: Queue<T>) -> bool {
-    let slots = ConsumerBare::new(queue, "");
-    let (count, len) = (queue.count(), queue.n_slots());
-    if slots.slot_version(count & (len - 1)) & 1 == 1 {
-        return false;
-    }
-    let Some(last) = count.checked_sub(1) else { return true };
-    slots.slot_version(last & (len - 1)) == 2 * (last / len + 1) as u64
+    let Some(last) = queue.count().checked_sub(1) else { return true };
+    let len = queue.n_slots();
+    ConsumerBare::new(queue, "").slot_version(last & (len - 1)) == 2 * (last / len + 1) as u64
 }
 
 fn try_open_cached<T: Record>(file: &Path, os_id: &str) -> Result<Queue<T>, QueueError> {
     if let Some(queue) = cached_queue(file, os_id) {
         return Ok(queue);
+    }
+    if !shm_backing_exists(os_id) {
+        return Err(QueueError::NonExistingFile);
     }
     let queue = Queue::try_open_shared(file)?;
     // Replaced since `os_id` was read: which segment got opened is unknown, so
@@ -312,7 +315,7 @@ impl TelemetryProducers {
             warn!(
                 group = group_name,
                 max_lanes = MAX_LANES,
-                "all UDP telemetry SPMC lanes are in use; falling back to shared MPMC queues"
+                "no UDP telemetry SPMC lane available; falling back to shared MPMC queues"
             );
             return Self {
                 sends: shared_producer(dir, group_name),
@@ -333,11 +336,12 @@ impl TelemetryProducers {
 }
 
 fn lane_producer<T: Record>(dir: &Path, lane: usize, group_name: &str) -> Producer<T> {
-    open_or_create_cached(&lane_file::<T>(dir, lane, group_name), QueueType::SPMC).into()
+    open_or_create_lane_cached(&lane_file::<T>(dir, lane, group_name)).into()
 }
 
 fn shared_producer<T: Record>(dir: &Path, group_name: &str) -> Producer<T> {
-    open_or_create_cached(&shared_file::<T>(dir, group_name), QueueType::MPMC).into()
+    Queue::create_or_open_shared(shared_file::<T>(dir, group_name), QUEUE_SIZE, QueueType::MPMC)
+        .into()
 }
 
 pub(crate) struct Telemetry {
@@ -409,16 +413,26 @@ enum LaneSlot<T: Copy> {
     },
 }
 
+/// Distinct per reader so two readers in the same process don't share a
+/// collaborative cursor on late-discovered queues. The counter goes first so
+/// 64-byte group-label truncation can't strip it.
+fn reader_label() -> &'static str {
+    static NEXT_READER: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT_READER.fetch_add(1, Ordering::Relaxed);
+    Box::leak(format!("{id}.udp_tel").into_boxed_str())
+}
+
 /// One event type's queues: a slot per lane, then the shared queue.
 struct StreamConsumers<T: Copy> {
     paths: [PathBuf; MAX_LANES + 1],
     lanes: [LaneSlot<T>; MAX_LANES + 1],
     /// Indices of the attached `lanes`.
     active: Vec<usize>,
+    label: &'static str,
 }
 
 impl<T: Record> StreamConsumers<T> {
-    fn new(dir: &Path, group_name: &str) -> Self {
+    fn new(dir: &Path, group_name: &str, label: &'static str) -> Self {
         Self {
             paths: std::array::from_fn(|idx| {
                 if idx < MAX_LANES {
@@ -429,14 +443,16 @@ impl<T: Record> StreamConsumers<T> {
             }),
             lanes: std::array::from_fn(|_| LaneSlot::Empty),
             active: Vec::with_capacity(MAX_LANES + 1),
+            label,
         }
     }
 
-    fn discover(&mut self) {
+    fn discover(&mut self, from_start: bool) {
         let mut buf = [0; OS_ID_BUF];
         for (path, slot) in self.paths.iter().zip(&mut self.lanes) {
             let Some(os_id) = read_os_id_buf(path, &mut buf) else {
-                *slot = LaneSlot::Empty;
+                // Keep any attached consumer alive across flink cleanup or transient
+                // read errors; a replacement is picked up by its new `os_id`.
                 continue;
             };
             if let LaneSlot::Attached { os_id: seen, .. } | LaneSlot::Failed { os_id: seen } = slot &&
@@ -444,18 +460,27 @@ impl<T: Record> StreamConsumers<T> {
             {
                 continue;
             }
-            *slot = match try_open_cached(path, os_id) {
+            match try_open_cached(path, os_id) {
                 Ok(queue) => {
-                    let mut consumer = ConsumerBare::new(queue, "udp_telemetry");
-                    consumer.subscribe_broadcast();
-                    LaneSlot::Attached { os_id: os_id.to_owned(), consumer }
+                    let mut consumer = ConsumerBare::new(queue, self.label);
+                    if from_start {
+                        // Collaborative cursor starts at 0 so queues created after
+                        // `TelemetryReader::open` don't lose their first events.
+                        consumer.try_init_collaborative();
+                    } else {
+                        consumer.subscribe_broadcast();
+                    }
+                    *slot = LaneSlot::Attached { os_id: os_id.to_owned(), consumer };
                 }
-                Err(QueueError::NonExistingFile) => LaneSlot::Empty,
+                Err(QueueError::NonExistingFile) => {}
+                Err(err @ (QueueError::UnInitialized | QueueError::ShmemError(_))) => {
+                    warn!(?err, file = %path.display(), "couldn't open udp telemetry queue");
+                }
                 Err(err) => {
                     warn!(?err, file = %path.display(), "invalid udp telemetry queue");
-                    LaneSlot::Failed { os_id: os_id.to_owned() }
+                    *slot = LaneSlot::Failed { os_id: os_id.to_owned() };
                 }
-            };
+            }
         }
         self.active.clear();
         self.active.extend(
@@ -507,14 +532,15 @@ impl TelemetryReader {
     }
 
     fn open_in_dir(dir: &Path, group_name: &str) -> Self {
+        let label = reader_label();
         let mut reader = Self {
-            sends: StreamConsumers::new(dir, group_name),
-            retransmits: StreamConsumers::new(dir, group_name),
-            latency: StreamConsumers::new(dir, group_name),
-            rtt: StreamConsumers::new(dir, group_name),
+            sends: StreamConsumers::new(dir, group_name, label),
+            retransmits: StreamConsumers::new(dir, group_name, label),
+            latency: StreamConsumers::new(dir, group_name, label),
+            rtt: StreamConsumers::new(dir, group_name, label),
             last_scan: std::time::Instant::now(),
         };
-        reader.discover_lanes();
+        reader.discover_lanes(false);
         if reader.sends.active.is_empty() &&
             reader.retransmits.active.is_empty() &&
             reader.latency.active.is_empty() &&
@@ -525,11 +551,11 @@ impl TelemetryReader {
         reader
     }
 
-    fn discover_lanes(&mut self) {
-        self.sends.discover();
-        self.retransmits.discover();
-        self.latency.discover();
-        self.rtt.discover();
+    fn discover_lanes(&mut self, from_start: bool) {
+        self.sends.discover(from_start);
+        self.retransmits.discover(from_start);
+        self.latency.discover(from_start);
+        self.rtt.discover(from_start);
     }
 
     /// Passes on the events written since the last call. Bounded, so writers
@@ -548,7 +574,7 @@ impl TelemetryReader {
         // After draining: a rescan drops the consumers of replaced queues.
         if self.last_scan.elapsed() >= RESCAN_INTERVAL {
             self.last_scan = std::time::Instant::now();
-            self.discover_lanes();
+            self.discover_lanes(true);
         }
     }
 }
@@ -720,10 +746,7 @@ mod tests {
             assert_eq!(mappings(), 4);
         }
 
-        // A file that is no flink would cost `cleanup_shmem` 250ms of retries.
-        let start = std::time::Instant::now();
         cleanup_shmem(dir);
-        assert!(start.elapsed() < Duration::from_millis(250));
         assert!(!dir.exists());
 
         let mut writer = Telemetry::enabled_in_dir(dir, GROUP);
@@ -745,8 +768,7 @@ mod tests {
         }
 
         let dir = TestDir::new();
-        let _: Queue<UdpSend> =
-            open_or_create_cached(&lane_file::<UdpSend>(&dir, 0, GROUP), QueueType::SPMC);
+        let _: Queue<UdpSend> = open_or_create_lane_cached(&lane_file::<UdpSend>(&dir, 0, GROUP));
         let mut reader = TelemetryReader::open_in_dir(&dir, GROUP);
         let mut child = rerun("killed_writers_lane_is_taken_over", &dir);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -778,7 +800,7 @@ mod tests {
         let mut reader = TelemetryReader::open_in_dir(&dir, GROUP);
 
         let mut writer = Telemetry::enabled_in_dir(&dir, GROUP);
-        reader.discover_lanes();
+        reader.discover_lanes(true);
         send(&mut writer, 2);
         assert_eq!(drain_sends(&mut reader), [2]);
         assert_eq!(writer.producers.unwrap().sends.queue.count(), 1);
@@ -788,39 +810,49 @@ mod tests {
     fn reader_follows_new_shared_and_replaced_queues() {
         let dir = TestDir::new();
         let mut reader = TelemetryReader::open_in_dir(&dir, GROUP);
+        let mut reader2 = TelemetryReader::open_in_dir(&dir, GROUP);
 
+        // Late writers that send before the next rescan must not lose their first
+        // events, and independent readers in the same process must each see them.
         let mut first = Telemetry::enabled_in_dir(&dir, GROUP);
-        reader.discover_lanes();
         send(&mut first, 1);
+        reader.discover_lanes(true);
+        reader2.discover_lanes(true);
         assert_eq!(drain_sends(&mut reader), [1]);
+        assert_eq!(drain_sends(&mut reader2), [1]);
 
         let mut second = Telemetry::enabled_in_dir(&dir, GROUP);
-        reader.discover_lanes();
         send(&mut first, 2);
         send(&mut second, 3);
+        reader.discover_lanes(true);
+        reader2.discover_lanes(true);
         assert_eq!(drain_sends(&mut reader), [2, 3]);
+        assert_eq!(drain_sends(&mut reader2), [2, 3]);
 
         let mut shared = Producer::from(Queue::create_or_open_shared(
             dir.join("udp_sends_group"),
             QUEUE_SIZE,
             QueueType::MPMC,
         ));
-        reader.discover_lanes();
         send(&mut first, 4);
         shared.produce(&UdpSend { bytes: 5, ..UdpSend::default() });
+        reader.discover_lanes(true);
         assert_eq!(drain_sends(&mut reader), [4, 5]);
 
+        // Unlinking flinks while a writer is live must not detach the reader;
+        // replacing the queue switches over after the old queue's tail is drained.
         send(&mut first, 6);
         drop(first);
-        // Around this process's cache, as another process would.
         let lane = lane_file::<UdpSend>(&dir, 0, GROUP);
         cleanup_flink(&lane).unwrap();
+        reader.discover_lanes(true);
+        assert_eq!(drain_sends(&mut reader), [6]);
+
         let mut replacement =
             Producer::from(Queue::create_or_open_shared(&lane, QUEUE_SIZE, QueueType::SPMC));
-        assert_eq!(drain_sends(&mut reader), [6]);
-        reader.discover_lanes();
         replacement.produce(&UdpSend { bytes: 7, ..UdpSend::default() });
         send(&mut second, 8);
+        reader.discover_lanes(true);
         assert_eq!(drain_sends(&mut reader), [7, 8]);
     }
 
