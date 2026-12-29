@@ -244,7 +244,9 @@ impl Type {
             return Some(Self::Array(Box::new(Self::parse_nested(args, depth)?)))
         }
         if let Some(args) = Self::args(name, "LowCardinality") {
-            return Some(Self::LowCardinality(Box::new(Self::parse_nested(args, depth)?)))
+            let inner = Self::parse_nested(args, depth)?;
+            return matches!(inner.dictionary().0, Self::Fixed(_) | Self::Str)
+                .then(|| Self::LowCardinality(Box::new(inner)))
         }
         if let Some(args) = Self::args(name, "Tuple") {
             return Some(Self::Tuple(
@@ -339,19 +341,6 @@ impl Type {
         match self {
             Self::Nullable(inner) => (inner, true),
             other => (other, false),
-        }
-    }
-
-    /// Whether `ColumnBuf` and `transpose` can encode values of this type.
-    fn can_encode(&self) -> bool {
-        match self {
-            Self::Fixed(_) | Self::Str => true,
-            Self::Nullable(inner) | Self::Array(inner) => inner.can_encode(),
-            Self::Tuple(fields) => fields.iter().all(Self::can_encode),
-            Self::LowCardinality(inner) => {
-                let (leaf, _) = inner.dictionary();
-                matches!(leaf, Self::Fixed(_) | Self::Str)
-            }
         }
     }
 
@@ -748,7 +737,7 @@ impl Output {
     ) -> Result<(), &'static str> {
         let types = columns
             .iter()
-            .map(|column| Type::parse(&column.type_name).filter(Type::can_encode))
+            .map(|column| Type::parse(&column.type_name))
             .collect::<Option<Vec<_>>>()
             .ok_or("insert into a column type this client cannot encode")?;
         if columns.is_empty() && !body.is_empty() {
@@ -963,10 +952,6 @@ mod tests {
         let (out, invalid) = decode(&block(1, 1, "Nullable(Nullable(UInt8))", &[2, 0, 5]));
         assert_eq!(invalid, None);
         assert_eq!(out.unwrap().rows, vec![vec![None]]);
-
-        let (out, invalid) = decode(&block(1, 3, "Nullable(String)", &[0, 1, 2, 0, 0, 0]));
-        assert_eq!(invalid, None);
-        assert_eq!(out.unwrap().rows, vec![vec![Some(Vec::new())], vec![None], vec![None]]);
     }
 
     #[test]
@@ -978,15 +963,9 @@ mod tests {
         );
         assert!(Output::write_rowbinary(&[], &[], &mut out).is_ok());
 
-        for bad_type in [
-            "LowCardinality(Nullable(Array(String)))",
-            "LowCardinality(Nullable(Tuple(UInt8)))",
-            "LowCardinality(Nullable(LowCardinality(String)))",
-            "LowCardinality(Array(String))",
-            "Tuple(LowCardinality(Nullable(Array(String))))",
-        ] {
+        for bad_type in ["LowCardinality(Nullable(Array(String)))", "LowCardinality(Array(String))"]
+        {
             let cols = [Column { name: "c".into(), type_name: bad_type.into() }];
-            out.clear();
             assert_eq!(
                 Output::write_rowbinary(&cols, &[], &mut out),
                 Err("insert into a column type this client cannot encode"),

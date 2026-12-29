@@ -747,23 +747,26 @@ impl ClickHouse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::{Column, compress_block};
 
-    fn data_packet(columns: &[Column], body: &[u8], codec: Option<Codec>) -> Vec<u8> {
+    /// Feeds `packets` copies of one data packet whose wire size is within
+    /// `limit` but whose decoded size is not.
+    fn feed_over_limit(
+        columns: &[Column],
+        body: &[u8],
+        packets: usize,
+        codec: Option<Codec>,
+        limit: usize,
+    ) {
         let mut raw = Vec::new();
         Output::write_rowbinary(columns, body, &mut raw).unwrap();
-        let mut packet = Vec::new();
-        put_uvarint(&mut packet, SERVER_DATA);
-        put_string(&mut packet, b"");
-        if let Some(codec) = codec {
-            packet.extend_from_slice(&compress_block(&raw, codec));
-        } else {
-            packet.extend_from_slice(&raw);
+        let mut payload = Vec::new();
+        for _ in 0..packets {
+            put_uvarint(&mut payload, SERVER_DATA);
+            put_string(&mut payload, b"");
+            push_block(&mut payload, &raw, codec);
         }
-        packet
-    }
+        assert!(payload.len() < limit);
 
-    fn feed_over_limit(payload: &[u8], codec: Option<Codec>, limit: usize) {
         let mut net = flux_network::Network::default();
         let group = net.add_group(TcpGroupConfig::default());
         let token = Token(1);
@@ -786,8 +789,12 @@ mod tests {
             outbox: Vec::new(),
         });
 
-        let event =
-            NetworkEvent::Message { group, token, payload, send_ts: flux_timing::Nanos::ZERO };
+        let event = NetworkEvent::Message {
+            group,
+            token,
+            payload: &payload,
+            send_ts: flux_timing::Nanos::ZERO,
+        };
         assert!(ch.on_event(&event));
         assert_eq!(ch.outcomes, vec![(QueryId(1), Err(Error::TooLarge))]);
         assert!(matches!(ch.conns[0].state, State::Dead));
@@ -801,11 +808,7 @@ mod tests {
             put_string(&mut body, &[b'a'; 64]);
         }
         for codec in [None, Some(Codec::Lz4)] {
-            let packet = data_packet(&cols, &body, codec);
-            assert!(packet.len() < 512);
-            let mut combined = packet.clone();
-            combined.extend_from_slice(&packet);
-            feed_over_limit(&combined, codec, 6000);
+            feed_over_limit(&cols, &body, 2, codec, 6000);
         }
     }
 
@@ -821,8 +824,7 @@ mod tests {
             put_string(&mut body, &[b'a'; 64]);
         }
         for codec in [None, Some(Codec::Lz4)] {
-            let packet = data_packet(&cols, &body, codec);
-            feed_over_limit(&packet, codec, 6000);
+            feed_over_limit(&cols, &body, 1, codec, 6000);
         }
     }
 }
