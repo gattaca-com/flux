@@ -30,8 +30,10 @@ fn attribute(message: &[u8], name: u8) -> Result<&[u8], &'static str> {
 pub struct Exchange {
     cnonce: Vec<u8>,
     client_first_bare: Vec<u8>,
-    auth_message: Vec<u8>,
-    salted_password: [u8; 32],
+}
+
+pub struct ServerFinal {
+    expected_signature: [u8; 32],
 }
 
 impl Exchange {
@@ -54,20 +56,15 @@ impl Exchange {
         body.extend_from_slice(b"SCRAM-SHA-256\0");
         body.extend_from_slice(&(message.len() as u32).to_be_bytes());
         body.extend_from_slice(&message);
-        let exchange = Self {
-            cnonce: cnonce.as_bytes().to_vec(),
-            client_first_bare: bare,
-            auth_message: Vec::new(),
-            salted_password: [0; 32],
-        };
+        let exchange = Self { cnonce: cnonce.as_bytes().to_vec(), client_first_bare: bare };
         (exchange, body)
     }
 
     pub fn client_final(
-        &mut self,
+        &self,
         password: &str,
         server_first: &[u8],
-    ) -> Result<Vec<u8>, &'static str> {
+    ) -> Result<(ServerFinal, Vec<u8>), &'static str> {
         let nonce = attribute(server_first, b'r')?;
         if nonce.len() <= self.cnonce.len() || !nonce.starts_with(&self.cnonce) {
             return Err("SCRAM server nonce misses the client nonce");
@@ -119,17 +116,17 @@ impl Exchange {
         response.extend_from_slice(&without_proof);
         response.extend_from_slice(b",p=");
         response.extend_from_slice(STANDARD.encode(proof).as_bytes());
-        self.auth_message = auth_message;
-        self.salted_password = salted;
-        Ok(response)
+        let expected_signature = hmac(&hmac(&salted, b"Server Key"), &auth_message);
+        Ok((ServerFinal { expected_signature }, response))
     }
+}
 
-    pub fn verify_server_final(&self, server_final: &[u8]) -> Result<(), &'static str> {
+impl ServerFinal {
+    pub fn verify(&self, server_final: &[u8]) -> Result<(), &'static str> {
         let signature = STANDARD
             .decode(attribute(server_final, b'v')?)
             .map_err(|_| "SCRAM server signature is not base64")?;
-        let expected = hmac(&hmac(&self.salted_password, b"Server Key"), &self.auth_message);
-        if signature.as_slice() == expected {
+        if signature.as_slice() == self.expected_signature {
             Ok(())
         } else {
             Err("SCRAM server signature mismatch")
@@ -143,11 +140,11 @@ mod tests {
 
     #[test]
     fn iteration_count_above_the_maximum_is_rejected() {
-        let (mut exchange, _) = Exchange::start("user", "cnonce");
+        let (exchange, _) = Exchange::start("user", "cnonce");
         let server_first = b"r=cnonceserver,s=c2FsdA==,i=4294967295";
         assert_eq!(
-            exchange.client_final("password", server_first),
-            Err("SCRAM iteration count is too large")
+            exchange.client_final("password", server_first).err(),
+            Some("SCRAM iteration count is too large")
         );
     }
 }

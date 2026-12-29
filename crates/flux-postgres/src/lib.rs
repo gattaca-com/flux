@@ -163,7 +163,8 @@ struct InFlight {
 
 enum Startup {
     AwaitAuth,
-    Sasl(scram::Exchange),
+    SaslContinue(scram::Exchange),
+    SaslFinal(scram::ServerFinal),
     AwaitReady,
 }
 
@@ -954,7 +955,7 @@ impl Startup {
                     };
                     let (exchange, response) = scram::Exchange::start(user, &cnonce);
                     Postgres::queue_raw(outbox, b'p', &response);
-                    *self = Self::Sasl(exchange);
+                    *self = Self::SaslContinue(exchange);
                     Ok(false)
                 }
                 _ => {
@@ -971,18 +972,22 @@ impl Startup {
                     Err(Error::UnsupportedAuth(name))
                 }
             },
-            Self::Sasl(exchange) => match method {
+            Self::SaslContinue(exchange) => match method {
                 11 => {
-                    let response =
+                    let (server_final, response) =
                         exchange.client_final(password, cursor.rest()).map_err(|message| {
                             warn!(%message, "SCRAM exchange failed");
                             Error::Protocol(message)
                         })?;
                     Postgres::queue_raw(outbox, b'p', &response);
+                    *self = Self::SaslFinal(server_final);
                     Ok(false)
                 }
+                _ => Err(Error::Protocol("authentication message out of sequence")),
+            },
+            Self::SaslFinal(server_final) => match method {
                 12 => {
-                    exchange.verify_server_final(cursor.rest()).map_err(|message| {
+                    server_final.verify(cursor.rest()).map_err(|message| {
                         warn!(%message, "SCRAM exchange failed");
                         Error::Protocol(message)
                     })?;
@@ -1067,5 +1072,86 @@ impl InFlight {
             b'H' | b'W' | b'c' | b'd' => Err(Error::Protocol("COPY TO STDOUT is not supported")),
             _ => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    use super::*;
+
+    fn auth_body(method: i32, payload: &[u8]) -> Vec<u8> {
+        let mut body = method.to_be_bytes().to_vec();
+        body.extend_from_slice(payload);
+        body
+    }
+
+    fn start_scram(startup: &mut Startup, outbox: &mut Vec<u8>) -> String {
+        let mut mechanisms = b"SCRAM-SHA-256\0".to_vec();
+        mechanisms.push(0);
+        assert_eq!(
+            startup.on_message(outbox, "user", "pencil", b'R', &auth_body(10, &mechanisms)),
+            Ok(false)
+        );
+        // Outbox holds: 'p' + u32 len + "SCRAM-SHA-256\0" + u32 msg_len +
+        // "n,,n=user,r=<cnonce>".
+        let cnonce_start = outbox.windows(3).position(|w| w == b",r=").unwrap() + 3;
+        String::from_utf8(outbox[cnonce_start..].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn rejects_unchallenged_sasl_final() {
+        let mut startup = Startup::AwaitAuth;
+        let mut outbox = Vec::new();
+        let _cnonce = start_scram(&mut startup, &mut outbox);
+
+        // Forge a server-final signature using an all-zero salted password and empty
+        // auth message.
+        let mut server_key = Hmac::<Sha256>::new_from_slice(&[0u8; 32]).unwrap();
+        server_key.update(b"Server Key");
+        let server_key = server_key.finalize().into_bytes();
+        let mut sig = Hmac::<Sha256>::new_from_slice(&server_key).unwrap();
+        sig.update(b"");
+        let forged = format!("v={}", STANDARD.encode(sig.finalize().into_bytes()));
+
+        assert_eq!(
+            startup.on_message(
+                &mut outbox,
+                "user",
+                "pencil",
+                b'R',
+                &auth_body(12, forged.as_bytes())
+            ),
+            Err(Error::Protocol("authentication message out of sequence"))
+        );
+    }
+
+    #[test]
+    fn rejects_repeated_sasl_continue() {
+        let mut startup = Startup::AwaitAuth;
+        let mut outbox = Vec::new();
+        let cnonce = start_scram(&mut startup, &mut outbox);
+
+        let challenge = format!("r={cnonce}SERVER,s={},i=1", STANDARD.encode(b"salt"));
+        let msg = auth_body(11, challenge.as_bytes());
+        assert_eq!(startup.on_message(&mut outbox, "user", "pencil", b'R', &msg), Ok(false));
+        let len_after_first = outbox.len();
+
+        // A second SASLContinue must be rejected without running PBKDF2 again.
+        let heavy = format!("r={cnonce}SERVER,s={},i=4000000", STANDARD.encode(b"salt"));
+        assert_eq!(
+            startup.on_message(
+                &mut outbox,
+                "user",
+                "pencil",
+                b'R',
+                &auth_body(11, heavy.as_bytes())
+            ),
+            Err(Error::Protocol("authentication message out of sequence"))
+        );
+        assert_eq!(outbox.len(), len_after_first);
     }
 }
