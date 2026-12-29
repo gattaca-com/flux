@@ -164,21 +164,15 @@ impl PoisonInfo {
         }
 
         let mut raw = Box::<QueueHeader>::new_uninit();
-        // SAFETY: zero-initializing all `HEADER_SIZE` bytes in place satisfies
-        // `slice::from_raw_parts_mut`'s initialization precondition before
-        // `read_exact_at` overwrites them.
         let bytes = unsafe {
             raw.as_mut_ptr().write_bytes(0, 1);
             std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), HEADER_SIZE)
         };
         file.read_exact_at(bytes, 0).ok()?;
-        // `QueueHeader::queue_type` sits at offset 0 (`#[repr(u8)]` variants 0..=2).
+        // `QueueHeader::queue_type` is `#[repr(u8)]` at offset 0 (0..=2).
         if bytes[0] > 2 {
             return None;
         }
-        // SAFETY: all bytes were initialized by `read_exact_at`, `raw` is aligned to
-        // `QueueHeader`, and every field (after validating `queue_type`) accepts any
-        // bit pattern.
         let header = unsafe { raw.assume_init_ref() };
         if !header.is_initialized() || header.elsize == 0 {
             return None;
@@ -205,13 +199,9 @@ impl PoisonInfo {
         }
 
         let mut raw = std::mem::MaybeUninit::<ArrayHeader>::zeroed();
-        // SAFETY: `raw` is zero-initialized and writable for `HEADER_SIZE` bytes,
-        // satisfying `slice::from_raw_parts_mut`'s precondition before `read_exact_at`.
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), HEADER_SIZE) };
         file.read_exact_at(bytes, 0).ok()?;
-        // SAFETY: all bytes were initialized by `read_exact_at` and every field of
-        // `ArrayHeader` accepts any bit pattern.
         let header = unsafe { raw.assume_init_ref() };
         if !header.is_initialized() || header.elsize == 0 {
             return None;
@@ -371,12 +361,8 @@ impl PoisonInfo {
         Some(version2 & 1 != 0) // Still odd = poisoned
     }
 
-    /// Walk `n_slots` seqlock slots starting at `buf_offset` in `file` with
-    /// stride `elsize`, reading the `u64` version at offset 0 of each slot via
-    /// `pread`.
-    ///
-    /// Using `pread` instead of `mmap` reads sparse tmpfs holes in `/dev/shm`
-    /// as zeros without faulting in physical pages.
+    /// Reads via `pread` so sparse tmpfs holes in `/dev/shm` do not fault in
+    /// physical pages.
     #[cfg(target_os = "linux")]
     fn scan_seqlock_slots_pread(
         file: &File,
@@ -399,7 +385,6 @@ impl PoisonInfo {
             Some(u64::from_ne_bytes(buf))
         };
 
-        // First pass: collect slots with odd versions.
         let mut odd_slots: Vec<usize> = Vec::new();
         if elsize <= 4096 {
             let slots_per_chunk = (CHUNK_BYTES / elsize).max(1);
@@ -441,10 +426,8 @@ impl PoisonInfo {
             return None;
         }
 
-        // Yield to let any in-flight writes complete.
         std::thread::yield_now();
 
-        // Second pass: re-check only the odd slots.
         let mut first_slot = None;
         let mut n_poisoned = 0;
         for &i in &odd_slots {
@@ -479,7 +462,6 @@ impl PoisonInfo {
             return None;
         }
 
-        // First pass: collect slots with odd versions.
         let mut odd_slots: Vec<usize> = Vec::new();
         for i in 0..n_slots {
             if i * elsize + std::mem::size_of::<AtomicU64>() > buf_remaining {
@@ -497,10 +479,8 @@ impl PoisonInfo {
             return None;
         }
 
-        // Yield to let any in-flight writes complete.
         std::thread::yield_now();
 
-        // Second pass: re-check only the odd slots.
         let mut first_slot = None;
         let mut n_poisoned = 0;
         for &i in &odd_slots {
