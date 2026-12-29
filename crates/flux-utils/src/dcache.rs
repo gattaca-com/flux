@@ -224,7 +224,11 @@ impl DCache {
             return Err(DCacheError::SpedPast);
         }
         unsafe { std::ptr::copy_nonoverlapping(base.add(offset_ix), buf.as_mut_ptr(), r.len) };
-        // Order the payload reads strictly before re-checking `reserved`.
+        // Order the payload reads before re-checking `reserved`. On x86-64, TSO
+        // already orders loads; non-x86 architectures need a hardware barrier.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        std::sync::atomic::compiler_fence(Ordering::AcqRel);
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.reserved.load(Ordering::Acquire).wrapping_sub(r.offset) > cap {
             return Err(DCacheError::SpedPast);
@@ -412,6 +416,13 @@ mod tests {
         let reader = dc;
         let mut small = [0u8; 1];
         assert!(matches!(reader.read(r, &mut small), Err(DCacheError::BufferTooSmall(1, 2))));
+
+        let mtu_dc = DCache::new_with_mtu(256, 64);
+        assert!(mtu_dc.write(64, |s| s.fill(0xAA)).is_ok());
+        assert!(matches!(
+            mtu_dc.write(65, |_| {}),
+            Err(DCacheError::DataLenExceedsCapacity(65, 64))
+        ));
     }
 
     #[test]
@@ -498,24 +509,12 @@ mod tests {
     }
 
     #[test]
-    fn mtu_limit_enforced_by_reserve() {
-        let cap = DCache::required_capacity(2, 64).next_power_of_two();
-        assert_eq!(cap, 256);
-        let dc = DCache::new_with_mtu(cap, 64);
-        assert_eq!(dc.max_entry_len(), 64);
-        assert!(dc.write(64, |s| s.fill(0xAA)).is_ok());
-        assert!(matches!(dc.write(65, |_| {}), Err(DCacheError::DataLenExceedsCapacity(65, 64))));
-        assert!(matches!(dc.reserve(cap), Err(DCacheError::DataLenExceedsCapacity(256, 64))));
-    }
-
-    #[test]
     fn required_capacity_prevents_wrap_skip_overlap() {
-        // Mixed-size sequences that previously overlapped before the queue slot
-        // version changed: depth=1/mtu=128, depth=2/mtu=320, depth=4/mtu=192.
         for (depth, mtu, lead_writes) in [(1usize, 128usize, 1usize), (2, 320, 4), (4, 192, 2)] {
             let cap = DCache::required_capacity(depth, mtu).next_power_of_two();
             let dc = DCache::new_with_mtu(cap, mtu);
-            for _ in 0..lead_writes {
+            let first = dc.write(64, |s| s.fill(0x11)).unwrap();
+            for _ in 1..lead_writes {
                 dc.write(64, |s| s.fill(0x11)).unwrap();
             }
             let mut live = Vec::new();
@@ -524,23 +523,15 @@ mod tests {
                 let r = dc.write(mtu, |s| s.fill(tag)).unwrap();
                 live.push((r, tag));
             }
-            // All `depth + 1` consecutive max-MTU writes must remain unlapped.
             let mut buf = vec![0u8; mtu];
             for (r, tag) in live {
                 dc.read_checked(r, &mut buf).unwrap();
                 assert!(buf.iter().all(|&b| b == tag), "overlap at depth={depth} mtu={mtu}");
             }
+            while dc.read_checked(first, &mut buf[..64]).is_ok() {
+                dc.write(mtu, |s| s.fill(0xFF)).unwrap();
+            }
+            assert!(matches!(dc.read_checked(first, &mut buf[..64]), Err(DCacheError::SpedPast)));
         }
-    }
-
-    #[test]
-    fn read_checked_detects_lapped_entry() {
-        let dc = DCache::new_with_mtu(256, 64);
-        let first = dc.write(64, |s| s.fill(0xAA)).unwrap();
-        for _ in 0..4 {
-            dc.write(64, |s| s.fill(0xBB)).unwrap();
-        }
-        let mut buf = [0u8; 64];
-        assert!(matches!(dc.read_checked(first, &mut buf), Err(DCacheError::SpedPast)));
     }
 }

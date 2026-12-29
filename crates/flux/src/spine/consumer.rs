@@ -528,9 +528,7 @@ pub struct SpineDCacheConsumer<T: 'static + Copy> {
     timers: ConsumerTimers,
     pub inner: queue::Consumer<InternalMessage<DCacheMsg<T>>>,
     dcache: DCachePtr,
-    /// Reusable 64-byte-aligned buffer for staging and validating dcache
-    /// payloads before exposing bytes to user callbacks, preserving `DCache`'s
-    /// cacheline alignment while preventing torn reads from reaching callbacks.
+    /// 64-byte-aligned staging buffer so torn reads never reach callbacks.
     scratch: Vec<AlignedChunk>,
 }
 
@@ -765,9 +763,6 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
         })
     }
 
-    /// Consumes the metadata header of a dcache-backed message without staging
-    /// or copying its dcache payload (for consumers such as gatherers that only
-    /// inspect the descriptor/metadata).
     #[inline]
     pub(crate) fn consume_metadata_internal_message<P>(
         &mut self,
@@ -874,7 +869,6 @@ mod tests {
         };
         let mut producers = DummyProducers(TrackingTimestamp::default());
 
-        // Matching version delivers 64-byte-aligned verified payload bytes.
         let mut seen = Vec::new();
         let mut ptr_addr = 0usize;
         let ok = consumer.finish_collaborative_dcache(
@@ -888,11 +882,8 @@ mod tests {
         );
         assert!(matches!(ok, Some(DCacheRead::Ok((m, ()))) if *m == 7));
         assert_eq!(&seen, b"original");
-        assert_eq!(ptr_addr % 64, 0, "staged payload must remain 64-byte aligned");
+        assert_eq!(ptr_addr % 64, 0);
 
-        // Advance ONLY `dcache` past a full lap while slot 0's seqlock version
-        // stays unchanged (e.g., MPMC wrap-ahead or direct dcache write): must
-        // return `Lost` and never invoke the callback.
         for _ in 0..4 {
             dcache.write(64, |s| s.fill(0xCC)).unwrap();
         }
@@ -907,10 +898,8 @@ mod tests {
             },
         );
         assert!(matches!(lost_dcache, Some(DCacheRead::Lost(m)) if *m == 7));
-        assert!(!called_on_dcache_lap, "callback must never run on a lapped dcache slot");
+        assert!(!called_on_dcache_lap);
 
-        // Also advance slot 0 past version 2 (producer wrapped queue slot) and
-        // ensure the callback never runs.
         let dref2 = dcache.write(8, |s| s.copy_from_slice(b"lapped!!")).unwrap();
         let msg2 =
             InternalMessage::new(TrackingTimestamp::default(), DCacheMsg::new(8, Some(dref2)));
@@ -928,6 +917,6 @@ mod tests {
             },
         );
         assert!(matches!(lost, Some(DCacheRead::Lost(m)) if *m == 7));
-        assert!(!called, "user callback must never run on a lapped/torn dcache slot");
+        assert!(!called);
     }
 }

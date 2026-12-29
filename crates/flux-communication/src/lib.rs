@@ -203,8 +203,6 @@ mod tests {
     #[test]
     fn shmem_queue_dcache_validates_mtu_within_same_segment_size() {
         let dir = tempfile::tempdir().unwrap();
-        // depth=4: mtu=1024 -> (4+2)*1024=6144 -> 8192; mtu=1280 -> (4+2)*1280=7680 ->
-        // 8192.
         assert_eq!(
             DCache::required_capacity(4, 1024).next_power_of_two(),
             DCache::required_capacity(4, 1280).next_power_of_two()
@@ -217,10 +215,6 @@ mod tests {
             1280,
             queue::QueueType::SPMC,
         );
-        assert_eq!(dc1.max_entry_len(), 1280);
-
-        // Reopening with a smaller MTU replaces the segment cleanly rather than
-        // mutating `dc1`'s live `max_entry_len` in place.
         let (_q2, dc2) = shmem_queue_dcache_with_base_dir::<_, _, u64>(
             dir.path(),
             "mtu-reopen-test",
@@ -229,7 +223,7 @@ mod tests {
             queue::QueueType::SPMC,
         );
         assert_eq!(dc2.max_entry_len(), 1024);
-        assert_eq!(dc1.max_entry_len(), 1280, "live mapping MTU must not be overwritten");
+        assert_eq!(dc1.max_entry_len(), 1280);
         cleanup_shmem(dir.path());
     }
 }

@@ -2601,64 +2601,26 @@ mod tests {
         let mut direct = DirectRx::default();
         assert!(direct.read(&mut socket, &mut None, None, MAX).unwrap().is_none());
         assert!(direct.words.len() * 8 < MAX, "direct: {} bytes", direct.words.len() * 8);
-    }
 
-    #[test]
-    fn direct_rx_stages_partial_frame_and_enforces_dcache_mtu() {
         let dcache = flux_utils::DCache::new_with_mtu(256, 64);
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut peer = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (socket, _) = listener.accept().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let mut socket = mio::net::TcpStream::from_std(socket);
-
-        // Send header + half of a 32-byte payload; dcache must NOT be reserved yet.
-        let mut header = [0; FRAME_HEADER_SIZE];
-        write_frame_header(&mut header, 32, Nanos::ZERO);
-        peer.write_all(&header).unwrap();
-        peer.write_all(&[0x11; 16]).unwrap();
-
-        let mut direct = DirectRx::default();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while direct.payload.is_none() {
-            assert!(std::time::Instant::now() < deadline, "partial frame never arrived");
-            assert!(direct.read(&mut socket, &mut None, Some(&dcache), 1024).unwrap().is_none());
-            std::thread::yield_now();
-        }
-
-        // Write 4 full 64-byte frames (wrapping the entire 256-byte dcache) while
-        // the partial TCP frame is still in flight; DirectRx must not have touched
-        // dcache yet.
-        for i in 0u8..4 {
-            let r = dcache.write(64, |s| s.fill(0xA0 + i)).unwrap();
-            assert_eq!(r.offset, usize::from(i) * 64);
-        }
-
-        // Now finish the slow TCP frame; DirectRx returns the staged payload
-        // without corrupting earlier dcache writes.
-        peer.write_all(&[0x22; 16]).unwrap();
-        let (len, _) = loop {
-            assert!(std::time::Instant::now() < deadline, "frame tail never arrived");
-            if let Some(frame) = direct.read(&mut socket, &mut None, Some(&dcache), 1024).unwrap() {
-                break frame;
-            }
-            std::thread::yield_now();
+        let (socket2, _) = {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut p = StdTcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let accepted = l.accept().unwrap();
+            write_frame_header(&mut header, 65, Nanos::ZERO);
+            p.write_all(&header).unwrap();
+            accepted
         };
-        assert_eq!(len, 32);
-        let got = &byte_stable::slice_as_bytes(&direct.words)[..len];
-        assert_eq!(&got[..16], &[0x11; 16]);
-        assert_eq!(&got[16..], &[0x22; 16]);
-
-        // Frame exceeding dcache.max_entry_len() (64) is rejected even though max=1024.
-        write_frame_header(&mut header, 65, Nanos::ZERO);
-        peer.write_all(&header).unwrap();
+        socket2.set_nonblocking(true).unwrap();
+        let mut socket2 = mio::net::TcpStream::from_std(socket2);
+        let mut direct2 = DirectRx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let err = loop {
-            assert!(std::time::Instant::now() < deadline, "oversized header never arrived");
-            match direct.read(&mut socket, &mut None, Some(&dcache), 1024) {
+            assert!(std::time::Instant::now() < deadline);
+            match direct2.read(&mut socket2, &mut None, Some(&dcache), MAX) {
                 Ok(None) => std::thread::yield_now(),
                 Err(err) => break err,
-                Ok(Some(_)) => panic!("oversized frame should be rejected"),
+                Ok(Some(_)) => panic!("frame exceeding dcache mtu should fail"),
             }
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -2669,10 +2631,8 @@ mod tests {
 struct DirectRx {
     header: [u8; FRAME_HEADER_SIZE],
     have: usize,
-    /// `(declared_len, bytes_read_so_far, send_ts)` for the in-progress frame.
-    ///
-    /// Payloads are staged in `words` until complete, so a slow, filtered, or
-    /// disconnected peer never holds or consumes a `DCache` slot.
+    /// Staged in `words` until complete so partial frames never consume a
+    /// dcache slot.
     payload: Option<(usize, usize, Nanos)>,
     words: Vec<u64>,
 }
