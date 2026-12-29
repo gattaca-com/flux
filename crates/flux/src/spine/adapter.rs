@@ -408,6 +408,37 @@ impl<S: FluxSpine> SpineAdapter<S> {
     }
 
     #[inline]
+    /// Metadata-only variant of [`Self::consume_with_dcache_internal_message`]
+    /// that skips copying dcache payload bytes when the caller only needs the
+    /// queue message itself.
+    pub fn consume_with_dcache_metadata_internal_message<T, F, G>(
+        &mut self,
+        mut on_msg: F,
+        mut on_sped_past: G,
+    ) -> bool
+    where
+        T: 'static + Copy,
+        S::Consumers: AsMut<SpineDCacheConsumer<T>>,
+        S::Producers: SpineProducers,
+        F: FnMut(&InternalMessage<T>, &mut S::Producers),
+        G: FnMut(&mut S::Producers),
+    {
+        let c: &mut SpineDCacheConsumer<T> = self.consumers.as_mut();
+        let mut handled = false;
+        while let Some(result) = c.consume_metadata_internal_message(&mut self.producers) {
+            match result {
+                Ok(msg) => {
+                    self.did_work = true;
+                    on_msg(&msg, &mut self.producers);
+                }
+                Err(_) => on_sped_past(&mut self.producers),
+            }
+            handled = true;
+        }
+        handled
+    }
+
+    #[inline]
     /// Internal-message variant of [`Self::consume_with_dcache`].
     pub fn consume_with_dcache_internal_message<T, R, F, G>(
         &mut self,

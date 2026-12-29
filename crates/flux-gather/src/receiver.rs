@@ -19,8 +19,9 @@ pub struct IncomingBlob {
 }
 
 pub trait BlobHandler<S: FluxSpine, U>: Tile<S> {
-    /// `blob` borrows the gather mapping and is valid only for the call.
-    /// Copy out whatever must outlive it; header-only work needs no copy.
+    /// `blob` is valid only for the call (spine delivery passes a validated,
+    /// 64-byte-aligned consumer snapshot; [`BlobConsumer::handle`] forwards the
+    /// caller's 8-byte-aligned slice). Copy out whatever must outlive the call.
     fn on_blob(&mut self, meta: &U, blob: &Blob, producers: &mut S::Producers);
 }
 
@@ -48,10 +49,11 @@ where
 {
     fn try_init(&mut self, adapter: &mut SpineAdapter<S>) -> bool {
         let producers: &SpineProducerWithDCache<IncomingBlob> = adapter.producers.as_ref();
-        let mut driver = Network::default().with_dcache(producers.dcache_ptr());
+        let dcache = producers.dcache_ptr();
+        let mut driver = Network::default().with_dcache(dcache);
         let group = driver.add_group(TcpGroupConfig {
             socket_buf_size: Some(self.socket_buf_size),
-            max_frame_size: u32::MAX as usize,
+            max_frame_size: dcache.max_entry_len().min(u32::MAX as usize),
             ..Default::default()
         });
         driver.listen(group, self.listen).expect("gather receiver couldn't listen");
@@ -73,9 +75,9 @@ where
     }
 }
 
-/// Hands each frame to the handler borrowed from the dcache mapping, so a
-/// torn slot never reaches it. The handler copies out whatever must outlive
-/// the call; header-only work needs no copy.
+/// Hands each frame to the handler as a validated snapshot slice, so a torn
+/// dcache slot never reaches it. The handler copies out whatever must outlive
+/// the call.
 pub struct BlobConsumer<U: Versioned, H> {
     handler: H,
     meta: PhantomData<fn() -> U>,

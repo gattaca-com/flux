@@ -8,7 +8,7 @@ use std::{
 
 use flux::spine::{SpineProducerWithDCache, SpineProducers};
 use flux_timing::{Duration, Nanos};
-use flux_utils::{DCachePtr, DCacheRef};
+use flux_utils::DCachePtr;
 use mio::{Events, Poll, Registry, Token};
 use rustc_hash::FxHashMap;
 use tracing::warn;
@@ -322,7 +322,6 @@ impl TcpGroupConfig {
 #[derive(Clone, Copy)]
 pub(crate) enum RxPayload<'a> {
     Raw(&'a [u8]),
-    DCache(DCacheRef),
 }
 
 /// Event emitted by [`Network::poll_with`].
@@ -576,9 +575,9 @@ impl DerefMut for Network {
 }
 
 impl Network {
-    /// Reads framed payloads directly into this dcache. Drain with
-    /// `poll_with_produce`; raw TCP groups cannot use this receive mode.
-    /// Attach before creating any endpoints or listeners.
+    /// Stages framed payloads and writes accepted messages into this dcache.
+    /// Drain with `poll_with_produce`; raw TCP groups cannot use this receive
+    /// mode. Attach before creating any endpoints or listeners.
     pub fn with_dcache(mut self, dcache: DCachePtr) -> Self {
         for group in &self.core.groups {
             match group {
@@ -595,15 +594,15 @@ impl Network {
                 GroupState::UdpV2(udp) => {
                     assert!(udp.is_empty(), "attach dcache before creating endpoints");
                     assert!(
-                        udp.max_message_size() <= dcache.capacity(),
-                        "udp max_message_size exceeds dcache capacity"
+                        udp.max_message_size() <= dcache.max_entry_len(),
+                        "udp max_message_size exceeds dcache max_entry_len"
                     );
                 }
                 GroupState::PubSub(pubsub) => {
                     assert!(pubsub.is_empty(), "attach dcache before creating endpoints");
                     assert!(
-                        pubsub.max_message_size() <= dcache.capacity(),
-                        "udp max_message_size exceeds dcache capacity"
+                        pubsub.max_message_size() <= dcache.max_entry_len(),
+                        "udp max_message_size exceeds dcache max_entry_len"
                     );
                 }
             }
@@ -641,16 +640,13 @@ impl Network {
     {
         assert!(self.core.dcache.is_none(), "use poll_with_produce with a dcache");
         self.drive(&mut |event| {
-            handler(event.map_payload(|payload| match payload {
-                RxPayload::Raw(bytes) => bytes,
-                RxPayload::DCache(_) => unreachable!(),
-            }));
+            handler(event.map_payload(|RxPayload::Raw(bytes)| bytes));
         })
     }
 
-    /// Produces references to messages received directly in the attached
-    /// dcache. Returning `None` from the callback skips production for that
-    /// message.
+    /// Produces references to messages written into the attached dcache.
+    /// `handler` runs on the transport-staged payload first; returning `None`
+    /// skips writing to the dcache and skips production for that message.
     pub fn poll_with_produce<T, P, F>(&mut self, produce: &mut P, mut handler: F) -> bool
     where
         T: 'static + Copy,
@@ -659,19 +655,16 @@ impl Network {
     {
         let dcache = self.core.dcache.expect("dcache required for poll_with_produce");
         self.drive(&mut |event| match event {
-            Event::Message { group, token, payload: RxPayload::DCache(dref), send_ts } => {
-                match dcache
-                    .map(dref, |payload| handler(Event::Message { group, token, payload, send_ts }))
-                {
-                    Ok(Some(value)) => produce.produce_with_dref(value, dref, send_ts),
-                    Ok(None) => {}
-                    Err(err) => warn!(?err, "dcache map failed"),
+            Event::Message { group, token, payload: RxPayload::Raw(payload), send_ts } => {
+                if let Some(value) = handler(Event::Message { group, token, payload, send_ts }) {
+                    match dcache.write(payload.len(), |dst| dst.copy_from_slice(payload)) {
+                        Ok(dref) => produce.produce_with_dref(value, dref, send_ts),
+                        Err(err) => warn!(?err, "dcache write failed"),
+                    }
                 }
             }
             other => {
-                handler(
-                    other.map_payload(|_| unreachable!("dcache receive returned heap payload")),
-                );
+                let _ = handler(other.map_payload(|_| unreachable!()));
             }
         })
     }
@@ -725,8 +718,10 @@ impl NetworkCore {
 
     fn assert_fits_dcache(&self, config: &UdpGroupConfigV2) {
         assert!(
-            self.dcache.as_deref().is_none_or(|dc| config.udp.max_message_size <= dc.capacity()),
-            "udp max_message_size exceeds dcache capacity"
+            self.dcache
+                .as_deref()
+                .is_none_or(|dc| config.udp.max_message_size <= dc.max_entry_len()),
+            "udp max_message_size exceeds dcache max_entry_len"
         );
     }
 
@@ -1417,11 +1412,8 @@ impl NetworkWithExternalPoll {
         self.core.handle_event(event, &mut |event| handler(event.map_payload(raw_payload)));
     }
 }
-fn raw_payload(payload: RxPayload<'_>) -> &[u8] {
-    match payload {
-        RxPayload::Raw(bytes) => bytes,
-        RxPayload::DCache(_) => unreachable!(),
-    }
+fn raw_payload(RxPayload::Raw(bytes): RxPayload<'_>) -> &[u8] {
+    bytes
 }
 
 /// Set kernel `SO_SNDBUF` and `SO_RCVBUF` on a socket.

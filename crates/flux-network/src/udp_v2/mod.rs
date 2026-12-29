@@ -101,13 +101,17 @@ pub(crate) fn deliver_message<F>(
 ) where
     F: FnMut(RxPayload<'_>, Nanos),
 {
-    match dcache {
-        None => deliver(RxPayload::Raw(bytes), send_ts),
-        Some(dc) => match dc.write(bytes.len(), |buf| buf.copy_from_slice(bytes)) {
-            Ok(dref) => deliver(RxPayload::DCache(dref), send_ts),
-            Err(e) => warn!("dcache write failed: {e}"),
-        },
+    if let Some(dc) = dcache &&
+        bytes.len() > dc.max_entry_len()
+    {
+        warn!(
+            len = bytes.len(),
+            max = dc.max_entry_len(),
+            "udp message exceeds dcache max_entry_len"
+        );
+        return;
     }
+    deliver(RxPayload::Raw(bytes), send_ts);
 }
 
 /// Delivers a peer's on-connect message, if it sent one.

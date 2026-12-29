@@ -519,11 +519,30 @@ pub enum DCacheRead<T, R> {
     Lost(T),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(64))]
+struct AlignedChunk([u8; 64]);
+
+#[derive(Debug)]
 pub struct SpineDCacheConsumer<T: 'static + Copy> {
     timers: ConsumerTimers,
     pub inner: queue::Consumer<InternalMessage<DCacheMsg<T>>>,
     dcache: DCachePtr,
+    /// Reusable 64-byte-aligned buffer for staging and validating dcache
+    /// payloads before exposing bytes to user callbacks, preserving `DCache`'s
+    /// cacheline alignment while preventing torn reads from reaching callbacks.
+    scratch: Vec<AlignedChunk>,
+}
+
+impl<T: 'static + Copy> Clone for SpineDCacheConsumer<T> {
+    fn clone(&self) -> Self {
+        Self {
+            timers: self.timers.clone(),
+            inner: self.inner,
+            dcache: self.dcache,
+            scratch: Vec::new(),
+        }
+    }
 }
 
 impl<T: 'static + Copy> Deref for SpineDCacheConsumer<T> {
@@ -550,7 +569,12 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
         let label = tile.name();
         let timer_label: &'static str = Box::leak(label.as_str().to_owned().into_boxed_str());
         let timers = ConsumerTimers::single::<_, S>(base_dir, label, short_typename::<T>());
-        Self { timers, inner: queue::Consumer::new(queue, timer_label), dcache }
+        Self {
+            timers,
+            inner: queue::Consumer::new(queue, timer_label),
+            dcache,
+            scratch: Vec::new(),
+        }
     }
 
     #[inline]
@@ -570,7 +594,12 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
         let timer_label: &'static str = Box::leak(label.as_str().to_owned().into_boxed_str());
         let timers =
             ConsumerTimers::per_producer::<_, S>(base_dir, label, short_typename::<T>(), tile_info);
-        Self { timers, inner: queue::Consumer::new(queue, timer_label), dcache }
+        Self {
+            timers,
+            inner: queue::Consumer::new(queue, timer_label),
+            dcache,
+            scratch: Vec::new(),
+        }
     }
 
     #[inline]
@@ -665,6 +694,37 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
     }
 
     #[inline]
+    fn stage_dcache_payload(
+        &mut self,
+        dref: flux_utils::DCacheRef,
+        slot_pos: usize,
+        slot_ver: u64,
+    ) -> Option<&[u8]> {
+        if self.inner.slot_version(slot_pos) != slot_ver {
+            return None;
+        }
+        if dref.len > self.dcache.capacity() {
+            return None;
+        }
+        let chunks = dref.len.div_ceil(64);
+        if self.scratch.len() < chunks {
+            self.scratch.resize(chunks, AlignedChunk([0; 64]));
+        }
+        // SAFETY: `AlignedChunk` is `#[repr(C, align(64))]` wrapping `[u8; 64]`,
+        // all bytes are initialized, and `chunks * 64 >= dref.len`.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.scratch.as_mut_ptr().cast::<u8>(), dref.len)
+        };
+        if self.dcache.read_checked(dref, dst).is_err() {
+            return None;
+        }
+        if self.inner.slot_version(slot_pos) != slot_ver {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(self.scratch.as_ptr().cast::<u8>(), dref.len) })
+    }
+
+    #[inline]
     fn finish_collaborative_dcache<P, R, F>(
         &mut self,
         res: Result<(InternalMessage<DCacheMsg<T>>, usize, u64), ReadError>,
@@ -686,14 +746,10 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
                 }
                 let user_msg = msg.with_data(msg.data().data);
                 let timer = self.timers.start_for(&msg);
-                let Ok(extracted) =
-                    self.dcache.map(dref, |payload| read(&user_msg, payload, &mut *producers))
-                else {
+                let Some(payload) = self.stage_dcache_payload(dref, slot_pos, slot_ver) else {
                     return Some(DCacheRead::Lost(user_msg));
                 };
-                if self.inner.slot_version(slot_pos) != slot_ver {
-                    return Some(DCacheRead::Lost(user_msg));
-                }
+                let extracted = read(&user_msg, payload, &mut *producers);
                 self.timers.record_processing_and_latency_from(timer, ingestion_t.into());
                 DCacheRead::Ok((user_msg, extracted))
             }
@@ -707,6 +763,34 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
             }
             Err(ReadError::Empty) => return None,
         })
+    }
+
+    /// Consumes the metadata header of a dcache-backed message without staging
+    /// or copying its dcache payload (for consumers such as gatherers that only
+    /// inspect the descriptor/metadata).
+    #[inline]
+    pub(crate) fn consume_metadata_internal_message<P>(
+        &mut self,
+        producers: &mut P,
+    ) -> Option<Result<InternalMessage<T>, ReadError>>
+    where
+        P: SpineProducers,
+    {
+        match self.inner.try_consume_with_epoch() {
+            Ok((&msg, _, _)) => {
+                let ingestion_t = msg.ingestion_time();
+                *producers.timestamp_mut().ingestion_t_mut() = ingestion_t;
+                let timer = self.timers.start_for(&msg);
+                let user_msg = msg.with_data(msg.data().data);
+                self.timers.record_processing_and_latency_from(timer, ingestion_t.into());
+                Some(Ok(user_msg))
+            }
+            Err(ReadError::SpedPast) => {
+                self.inner.reset();
+                Some(Err(ReadError::SpedPast))
+            }
+            Err(ReadError::Empty) => None,
+        }
     }
 
     #[inline]
@@ -729,13 +813,10 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
                 }
                 let user_msg = msg.with_data(msg.data().data);
                 let timer = self.timers.start_for(&msg);
-                let Ok(extracted) = self.dcache.map(dref, |payload| read(&user_msg, payload))
-                else {
+                let Some(payload) = self.stage_dcache_payload(dref, slot_pos, slot_ver) else {
                     return Some(DCacheRead::Lost(user_msg));
                 };
-                if self.inner.slot_version(slot_pos) != slot_ver {
-                    return Some(DCacheRead::Lost(user_msg));
-                }
+                let extracted = read(&user_msg, payload);
                 self.timers.record_processing_and_latency_from(timer, ingestion_t.into());
                 Some(DCacheRead::Ok((user_msg, extracted)))
             }
@@ -745,5 +826,108 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
             }
             Err(ReadError::Empty) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use flux_communication::queue::{Producer, Queue, QueueType};
+    use flux_timing::TrackingTimestamp;
+    use flux_utils::{DCache, DCachePtr};
+
+    use super::*;
+
+    struct DummyProducers(TrackingTimestamp);
+
+    impl SpineProducers for DummyProducers {
+        fn timestamp(&self) -> &TrackingTimestamp {
+            &self.0
+        }
+
+        fn timestamp_mut(&mut self) -> &mut TrackingTimestamp {
+            &mut self.0
+        }
+    }
+
+    #[test]
+    fn torn_dcache_slot_never_invokes_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = Queue::<InternalMessage<DCacheMsg<u64>>>::new(2, QueueType::SPMC);
+        let dcache = DCache::new_with_mtu(256, 64);
+        let dcache_ptr = unsafe { DCachePtr::from_raw(std::sync::Arc::as_ptr(&dcache)) };
+
+        let mut producer = Producer::from(q);
+        let dref = dcache.write(8, |s| s.copy_from_slice(b"original")).unwrap();
+        let msg = InternalMessage::new(TrackingTimestamp::default(), DCacheMsg::new(7, Some(dref)));
+        producer.produce(&msg);
+
+        let timers = ConsumerTimers::Single(Timer::new_with_base_dir(
+            dir.path(),
+            "dcache-torn-test",
+            "test-timer",
+        ));
+        let mut consumer = SpineDCacheConsumer {
+            timers,
+            inner: queue::Consumer::new(q, "torn-test"),
+            dcache: dcache_ptr,
+            scratch: Vec::new(),
+        };
+        let mut producers = DummyProducers(TrackingTimestamp::default());
+
+        // Matching version delivers 64-byte-aligned verified payload bytes.
+        let mut seen = Vec::new();
+        let mut ptr_addr = 0usize;
+        let ok = consumer.finish_collaborative_dcache(
+            Ok((msg, 0, 2)),
+            false,
+            &mut producers,
+            |_, payload, _| {
+                ptr_addr = payload.as_ptr() as usize;
+                seen.extend_from_slice(payload);
+            },
+        );
+        assert!(matches!(ok, Some(DCacheRead::Ok((m, ()))) if *m == 7));
+        assert_eq!(&seen, b"original");
+        assert_eq!(ptr_addr % 64, 0, "staged payload must remain 64-byte aligned");
+
+        // Advance ONLY `dcache` past a full lap while slot 0's seqlock version
+        // stays unchanged (e.g., MPMC wrap-ahead or direct dcache write): must
+        // return `Lost` and never invoke the callback.
+        for _ in 0..4 {
+            dcache.write(64, |s| s.fill(0xCC)).unwrap();
+        }
+        assert_eq!(consumer.inner.slot_version(0), 2);
+        let mut called_on_dcache_lap = false;
+        let lost_dcache = consumer.finish_collaborative_dcache(
+            Ok((msg, 0, 2)),
+            false,
+            &mut producers,
+            |_, _, _| {
+                called_on_dcache_lap = true;
+            },
+        );
+        assert!(matches!(lost_dcache, Some(DCacheRead::Lost(m)) if *m == 7));
+        assert!(!called_on_dcache_lap, "callback must never run on a lapped dcache slot");
+
+        // Also advance slot 0 past version 2 (producer wrapped queue slot) and
+        // ensure the callback never runs.
+        let dref2 = dcache.write(8, |s| s.copy_from_slice(b"lapped!!")).unwrap();
+        let msg2 =
+            InternalMessage::new(TrackingTimestamp::default(), DCacheMsg::new(8, Some(dref2)));
+        producer.produce(&msg2);
+        producer.produce(&msg2);
+        assert_ne!(consumer.inner.slot_version(0), 2);
+
+        let mut called = false;
+        let lost = consumer.finish_collaborative_dcache(
+            Ok((msg, 0, 2)),
+            false,
+            &mut producers,
+            |_, _, _| {
+                called = true;
+            },
+        );
+        assert!(matches!(lost, Some(DCacheRead::Lost(m)) if *m == 7));
+        assert!(!called, "user callback must never run on a lapped/torn dcache slot");
     }
 }

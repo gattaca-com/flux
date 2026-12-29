@@ -482,12 +482,9 @@ pub fn from_spine(attr: TokenStream, item: TokenStream) -> TokenStream {
             let report_lap =
                 on_lap.as_ref().map(|path| quote! { #path(stringify!(#field_ident)); });
             gather_passes.push(quote_spanned! { inner_ty_span =>
-                adapter.consume_with_dcache_internal_message(
-                    |_: &::flux::timing::InternalMessage<#inner_ty>, _payload: &[u8]| {},
-                    |r, _| match r {
-                        ::flux::spine::DCacheRead::Ok((m, ())) | ::flux::spine::DCacheRead::NoRef(m) | ::flux::spine::DCacheRead::Lost(m) => cache.push(&m),
-                        ::flux::spine::DCacheRead::SpedPast => { #report_lap }
-                    },
+                adapter.consume_with_dcache_metadata_internal_message(
+                    |m: &::flux::timing::InternalMessage<#inner_ty>, _| cache.push(m),
+                    |_| { #report_lap },
                 );
             });
         } else {

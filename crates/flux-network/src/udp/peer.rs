@@ -1169,8 +1169,8 @@ impl UdpPeer {
             return;
         }
         // Never acked, so the sender's backlog policy surfaces the mismatch.
-        if dcache.is_some_and(|dc| len > dc.capacity()) {
-            warn!(%self.addr, len, "udp message exceeds dcache capacity, not acked");
+        if dcache.is_some_and(|dc| len > dc.max_entry_len()) {
+            warn!(%self.addr, len, "udp message exceeds dcache max_entry_len, not acked");
             return;
         }
         if self.config.reliable {
@@ -1200,13 +1200,7 @@ impl UdpPeer {
         let send_ts = Nanos(header.send_ts);
 
         if total == 1 {
-            match dcache {
-                None => self.deliver(RxPayload::Raw(payload), send_ts, deliver),
-                Some(dc) => match dc.write(len, |buf| buf.copy_from_slice(payload)) {
-                    Ok(dref) => self.deliver(RxPayload::DCache(dref), send_ts, deliver),
-                    Err(e) => warn!("dcache write failed: {e}"),
-                },
-            }
+            self.deliver(RxPayload::Raw(payload), send_ts, deliver);
             return;
         }
 
@@ -1223,13 +1217,7 @@ impl UdpPeer {
         let done = self.rx.partials.swap_remove(pos);
         let send_ts = Nanos(done.send_ts);
         let bytes = &done.buf[..len];
-        match dcache {
-            None => self.deliver(RxPayload::Raw(bytes), send_ts, deliver),
-            Some(dc) => match dc.write(len, |buf| buf.copy_from_slice(bytes)) {
-                Ok(dref) => self.deliver(RxPayload::DCache(dref), send_ts, deliver),
-                Err(e) => warn!("dcache write failed: {e}"),
-            },
-        }
+        self.deliver(RxPayload::Raw(bytes), send_ts, deliver);
         self.rx.spare.push(done);
     }
 

@@ -7,7 +7,7 @@ use std::{
 
 use flux_communication::Timer;
 use flux_timing::{Duration, Instant, Nanos, Repeater};
-use flux_utils::{DCache, DCacheRef};
+use flux_utils::DCache;
 use mio::{Interest, Registry, Token, event::Event as MioEvent, net::TcpListener};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use tracing::{debug, error, info, warn};
@@ -2086,7 +2086,7 @@ impl FramedStream {
                         dcache,
                         max_frame,
                     ) {
-                        Ok(Some((dref, ts))) => {
+                        Ok(Some((len, ts))) => {
                             if tls.is_some() &&
                                 self.announce_tls(registry, config, timers, tls, on_message) ==
                                     StreamState::Disconnected
@@ -2098,15 +2098,11 @@ impl FramedStream {
                                     latency.emit_latency_from_nanos(ts, Nanos::now());
                                 }
                             }
-                            let payload = if dcache.is_some() {
-                                RxPayload::DCache(dref)
-                            } else {
-                                RxPayload::Raw(
-                                    &byte_stable::slice_as_bytes(
-                                        &self.direct_rx.as_ref().unwrap().words,
-                                    )[..dref.len],
-                                )
-                            };
+                            let payload = RxPayload::Raw(
+                                &byte_stable::slice_as_bytes(
+                                    &self.direct_rx.as_ref().unwrap().words,
+                                )[..len],
+                            );
                             on_message(Some(payload), ts);
                         }
                         Ok(None) => break,
@@ -2606,13 +2602,78 @@ mod tests {
         assert!(direct.read(&mut socket, &mut None, None, MAX).unwrap().is_none());
         assert!(direct.words.len() * 8 < MAX, "direct: {} bytes", direct.words.len() * 8);
     }
+
+    #[test]
+    fn direct_rx_stages_partial_frame_and_enforces_dcache_mtu() {
+        let dcache = flux_utils::DCache::new_with_mtu(256, 64);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut peer = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut socket = mio::net::TcpStream::from_std(socket);
+
+        // Send header + half of a 32-byte payload; dcache must NOT be reserved yet.
+        let mut header = [0; FRAME_HEADER_SIZE];
+        write_frame_header(&mut header, 32, Nanos::ZERO);
+        peer.write_all(&header).unwrap();
+        peer.write_all(&[0x11; 16]).unwrap();
+
+        let mut direct = DirectRx::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while direct.payload.is_none() {
+            assert!(std::time::Instant::now() < deadline, "partial frame never arrived");
+            assert!(direct.read(&mut socket, &mut None, Some(&dcache), 1024).unwrap().is_none());
+            std::thread::yield_now();
+        }
+
+        // Write 4 full 64-byte frames (wrapping the entire 256-byte dcache) while
+        // the partial TCP frame is still in flight; DirectRx must not have touched
+        // dcache yet.
+        for i in 0u8..4 {
+            let r = dcache.write(64, |s| s.fill(0xA0 + i)).unwrap();
+            assert_eq!(r.offset, usize::from(i) * 64);
+        }
+
+        // Now finish the slow TCP frame; DirectRx returns the staged payload
+        // without corrupting earlier dcache writes.
+        peer.write_all(&[0x22; 16]).unwrap();
+        let (len, _) = loop {
+            assert!(std::time::Instant::now() < deadline, "frame tail never arrived");
+            if let Some(frame) = direct.read(&mut socket, &mut None, Some(&dcache), 1024).unwrap() {
+                break frame;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(len, 32);
+        let got = &byte_stable::slice_as_bytes(&direct.words)[..len];
+        assert_eq!(&got[..16], &[0x11; 16]);
+        assert_eq!(&got[16..], &[0x22; 16]);
+
+        // Frame exceeding dcache.max_entry_len() (64) is rejected even though max=1024.
+        write_frame_header(&mut header, 65, Nanos::ZERO);
+        peer.write_all(&header).unwrap();
+        let err = loop {
+            assert!(std::time::Instant::now() < deadline, "oversized header never arrived");
+            match direct.read(&mut socket, &mut None, Some(&dcache), 1024) {
+                Ok(None) => std::thread::yield_now(),
+                Err(err) => break err,
+                Ok(Some(_)) => panic!("oversized frame should be rejected"),
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 #[derive(Default)]
 struct DirectRx {
     header: [u8; FRAME_HEADER_SIZE],
     have: usize,
-    payload: Option<(DCacheRef, usize, Nanos)>,
+    /// `(declared_len, bytes_read_so_far, send_ts)` for the in-progress frame.
+    ///
+    /// Payloads are staged in `words` until complete, so a slow, filtered, or
+    /// disconnected peer never holds or consumes a `DCache` slot.
+    payload: Option<(usize, usize, Nanos)>,
     words: Vec<u64>,
 }
 impl DirectRx {
@@ -2622,37 +2683,33 @@ impl DirectRx {
         tls: &mut Option<Box<Session>>,
         dcache: Option<&DCache>,
         max: usize,
-    ) -> io::Result<Option<(DCacheRef, Nanos)>> {
+    ) -> io::Result<Option<(usize, Nanos)>> {
+        let limit = dcache.map_or(max, |dc| max.min(dc.max_entry_len()));
         loop {
-            if let Some((dref, offset, ts)) = &mut self.payload {
-                let result = if let Some(dcache) = dcache {
-                    dcache
-                        .write_into(*dref, *offset, |bytes| read_plaintext(socket, tls, bytes))
-                        .map_err(|err| io::Error::other(format!("dcache write: {err}")))?
-                } else {
-                    // Grows only once filled, so the peer's declared length
-                    // never sizes the buffer ahead of its bytes. A frame that
-                    // fits never fills it.
-                    if *offset == self.words.len() * 8 {
-                        let size = dref.len.min(2 * *offset).max(INITIAL_RX_BUFFER_SIZE.min(max));
-                        self.words.resize(size.div_ceil(8), 0);
-                    }
-                    let end = dref.len.min(self.words.len() * 8);
-                    read_plaintext(
-                        socket,
-                        tls,
-                        &mut byte_stable::words_as_bytes_mut(&mut self.words)[*offset..end],
-                    )
-                };
+            if let Some((len, offset, ts)) = &mut self.payload {
+                // Grows only once filled, so the peer's declared length never
+                // sizes the buffer ahead of its bytes. A frame that fits never
+                // fills it.
+                if *offset == self.words.len() * 8 {
+                    let size = (*len).min(2 * *offset).max(INITIAL_RX_BUFFER_SIZE.min(limit));
+                    self.words.resize(size.div_ceil(8), 0);
+                }
+                let end = (*len).min(self.words.len() * 8);
+                let result = read_plaintext(
+                    socket,
+                    tls,
+                    &mut byte_stable::words_as_bytes_mut(&mut self.words)[*offset..end],
+                );
                 match result {
                     Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(n) => {
                         *offset += n;
-                        if *offset == dref.len {
-                            let result = (*dref, *ts);
+                        if *offset == *len {
+                            let len = *len;
+                            let ts = *ts;
                             self.payload = None;
                             self.have = 0;
-                            return Ok(Some(result));
+                            return Ok(Some((len, ts)));
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
@@ -2667,24 +2724,17 @@ impl DirectRx {
                 }
                 if self.have == FRAME_HEADER_SIZE {
                     let len = frame_payload_len(&self.header);
-                    if len > max {
+                    if len > limit {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            format!("frame of {len} bytes exceeds the {max}-byte maximum"),
+                            format!("frame of {len} bytes exceeds the {limit}-byte maximum"),
                         ));
                     }
                     if len == 0 {
                         self.have = 0;
                         continue;
                     }
-                    let dref = if let Some(dcache) = dcache {
-                        dcache
-                            .reserve(len)
-                            .map_err(|err| io::Error::other(format!("dcache reserve: {err}")))?
-                    } else {
-                        DCacheRef { offset: 0, len }
-                    };
-                    self.payload = Some((dref, 0, frame_send_ts(&self.header)));
+                    self.payload = Some((len, 0, frame_send_ts(&self.header)));
                 }
             }
         }

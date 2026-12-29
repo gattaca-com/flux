@@ -50,7 +50,9 @@ pub enum DCacheError {
 #[repr(C, align(64))]
 pub struct DCache {
     reserved: AtomicUsize,
-    _pad: [u8; CACHELINE - size_of::<AtomicUsize>()],
+    /// Maximum payload length accepted by `reserve` (`0` = full `capacity()`).
+    max_entry_len: AtomicUsize,
+    _pad: [u8; CACHELINE - 2 * size_of::<AtomicUsize>()],
     data: UnsafeCell<[u8]>,
 }
 
@@ -60,18 +62,39 @@ unsafe impl Sync for DCache {}
 const CACHELINE: usize = 64;
 
 impl DCache {
-    /// Minimum dcache capacity for the epoch check in `consume_dcache` to be
-    /// sufficient. The producer must publish at least `queue_depth` messages of
-    /// max possible size to lap dcache, guaranteeing the consumer's
-    /// held slot seqlock version will have changed before any region is reused.
+    /// Minimum dcache capacity so that `queue_depth` live entries plus one
+    /// in-flight entry being written before its queue slot advances — including
+    /// up to one wrap-skip gap of `aligned_mtu - 64` bytes — never overlap.
     pub fn required_capacity(queue_depth: usize, mtu: usize) -> usize {
-        (queue_depth + 1) * Self::next_multiple_of_64(mtu)
+        let aligned_mtu =
+            mtu.checked_next_multiple_of(CACHELINE).expect("dcache mtu alignment overflow");
+        queue_depth
+            .checked_add(2)
+            .and_then(|slots| slots.checked_mul(aligned_mtu))
+            .expect("dcache required_capacity overflow")
     }
 
     #[allow(clippy::cast_ptr_alignment)]
     pub fn from_ptr(ptr: *mut u8, n: usize) -> *const Self {
         assert!(n.is_power_of_two() && n.is_multiple_of(CACHELINE));
         std::ptr::slice_from_raw_parts_mut(ptr, n) as *const Self
+    }
+
+    /// Interprets a pre-mapped cacheline-aligned buffer of `64 + n` bytes as a
+    /// [`DCache`] and records `mtu` as the maximum accepted entry length.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be non-null, 64-byte aligned, and valid for atomic reads and
+    /// writes across `64 + n` bytes for the lifetime of any resulting
+    /// [`DCache`] reference.
+    #[allow(clippy::cast_ptr_alignment)]
+    pub unsafe fn from_ptr_with_mtu(ptr: *mut u8, n: usize, mtu: usize) -> *const Self {
+        assert!(!ptr.is_null() && (ptr as usize).is_multiple_of(CACHELINE));
+        assert!(mtu > 0 && mtu <= n, "mtu ({mtu}) must be in 1..={n}");
+        let dc = Self::from_ptr(ptr, n);
+        unsafe { (*dc).max_entry_len.store(mtu, Ordering::Release) };
+        dc
     }
 
     pub fn new(n: usize) -> Arc<Self> {
@@ -84,6 +107,38 @@ impl DCache {
             }
             #[allow(clippy::cast_ptr_alignment)]
             Arc::from(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, n) as *mut Self))
+        }
+    }
+
+    /// Allocates a [`DCache`] of `n` bytes that rejects reservations larger
+    /// than `mtu` bytes.
+    pub fn new_with_mtu(n: usize, mtu: usize) -> Arc<Self> {
+        assert!(mtu > 0 && mtu <= n, "mtu ({mtu}) must be in 1..={n}");
+        let dc = Self::new(n);
+        dc.max_entry_len.store(mtu, Ordering::Release);
+        dc
+    }
+
+    /// Maximum single-entry payload length accepted by [`Self::reserve`].
+    #[inline]
+    pub fn max_entry_len(&self) -> usize {
+        let cap = self.capacity();
+        let limit = self.max_entry_len.load(Ordering::Acquire);
+        if limit == 0 || limit > cap { cap } else { limit }
+    }
+
+    /// Sets `max_entry_len` from `0` (legacy unset mapping) to `mtu`, returning
+    /// the resulting stored value.
+    #[inline]
+    pub fn init_max_entry_len_if_unset(&self, mtu: usize) -> usize {
+        assert!(
+            mtu > 0 && mtu <= self.capacity(),
+            "mtu ({mtu}) must be in 1..={}",
+            self.capacity()
+        );
+        match self.max_entry_len.compare_exchange(0, mtu, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => mtu,
+            Err(existing) => existing,
         }
     }
 
@@ -105,8 +160,9 @@ impl DCache {
         }
 
         let n = self.capacity();
-        if len > n {
-            return Err(DCacheError::DataLenExceedsCapacity(len, n));
+        let max_len = self.max_entry_len();
+        if len > max_len {
+            return Err(DCacheError::DataLenExceedsCapacity(len, max_len));
         }
 
         let slot_size = Self::next_multiple_of_64(len);
@@ -122,7 +178,7 @@ impl DCache {
             };
             if self
                 .reserved
-                .compare_exchange_weak(curr, next, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange_weak(curr, next, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
             {
                 return Ok(DCacheRef { offset: actual, len });
@@ -139,8 +195,7 @@ impl DCache {
         if offset > r.len {
             return Err(DCacheError::InvalidWriteIntoOffset(offset, r.len));
         }
-        let base = self.data.get().cast::<u8>();
-        let offset_ix = r.offset & (self.capacity() - 1);
+        let (base, offset_ix) = self.deref(r)?;
         let buf =
             unsafe { std::slice::from_raw_parts_mut(base.add(offset_ix + offset), r.len - offset) };
         Ok(f(buf))
@@ -153,6 +208,27 @@ impl DCache {
         }
         let (base, offset_ix) = self.deref(r)?;
         unsafe { std::ptr::copy_nonoverlapping(base.add(offset_ix), buf.as_mut_ptr(), r.len) };
+        Ok(())
+    }
+
+    /// Copies `r` into `buf` and verifies via [`Self::reserved`] both before
+    /// and after the copy that no subsequent reservation lapped `r`'s region.
+    #[inline]
+    pub fn read_checked(&self, r: DCacheRef, buf: &mut [u8]) -> Result<(), DCacheError> {
+        if r.len > buf.len() {
+            return Err(DCacheError::BufferTooSmall(buf.len(), r.len));
+        }
+        let (base, offset_ix) = self.deref(r)?;
+        let cap = self.capacity();
+        if self.reserved.load(Ordering::Acquire).wrapping_sub(r.offset) > cap {
+            return Err(DCacheError::SpedPast);
+        }
+        unsafe { std::ptr::copy_nonoverlapping(base.add(offset_ix), buf.as_mut_ptr(), r.len) };
+        // Order the payload reads strictly before re-checking `reserved`.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.reserved.load(Ordering::Acquire).wrapping_sub(r.offset) > cap {
+            return Err(DCacheError::SpedPast);
+        }
         Ok(())
     }
 
@@ -419,5 +495,52 @@ mod tests {
             h.join().unwrap();
         }
         read_handle.join().unwrap();
+    }
+
+    #[test]
+    fn mtu_limit_enforced_by_reserve() {
+        let cap = DCache::required_capacity(2, 64).next_power_of_two();
+        assert_eq!(cap, 256);
+        let dc = DCache::new_with_mtu(cap, 64);
+        assert_eq!(dc.max_entry_len(), 64);
+        assert!(dc.write(64, |s| s.fill(0xAA)).is_ok());
+        assert!(matches!(dc.write(65, |_| {}), Err(DCacheError::DataLenExceedsCapacity(65, 64))));
+        assert!(matches!(dc.reserve(cap), Err(DCacheError::DataLenExceedsCapacity(256, 64))));
+    }
+
+    #[test]
+    fn required_capacity_prevents_wrap_skip_overlap() {
+        // Mixed-size sequences that previously overlapped before the queue slot
+        // version changed: depth=1/mtu=128, depth=2/mtu=320, depth=4/mtu=192.
+        for (depth, mtu, lead_writes) in [(1usize, 128usize, 1usize), (2, 320, 4), (4, 192, 2)] {
+            let cap = DCache::required_capacity(depth, mtu).next_power_of_two();
+            let dc = DCache::new_with_mtu(cap, mtu);
+            for _ in 0..lead_writes {
+                dc.write(64, |s| s.fill(0x11)).unwrap();
+            }
+            let mut live = Vec::new();
+            for i in 0..=depth {
+                let tag = (i as u8) + 1;
+                let r = dc.write(mtu, |s| s.fill(tag)).unwrap();
+                live.push((r, tag));
+            }
+            // All `depth + 1` consecutive max-MTU writes must remain unlapped.
+            let mut buf = vec![0u8; mtu];
+            for (r, tag) in live {
+                dc.read_checked(r, &mut buf).unwrap();
+                assert!(buf.iter().all(|&b| b == tag), "overlap at depth={depth} mtu={mtu}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_checked_detects_lapped_entry() {
+        let dc = DCache::new_with_mtu(256, 64);
+        let first = dc.write(64, |s| s.fill(0xAA)).unwrap();
+        for _ in 0..4 {
+            dc.write(64, |s| s.fill(0xBB)).unwrap();
+        }
+        let mut buf = [0u8; 64];
+        assert!(matches!(dc.read_checked(first, &mut buf), Err(DCacheError::SpedPast)));
     }
 }
