@@ -39,6 +39,80 @@ pub struct ArrayVec<T: Copy, const N: usize> {
     data: [MaybeUninit<T>; N],
 }
 
+// Safety: `#[repr(C)]` with `LAYOUT_PROOF` ruling out padding in `T` and around
+// `len`/`data`. `ALL_BYTES_INIT` is `false` because slots past `len` may be
+// uninitialized; `write_bytes` copies only `len` and `data[..len]` and zeroes
+// the tail in `dst`. `is_valid` checks `len <= N` and validates `data[..len]`
+// (arbitrary initialized tail bytes are valid for `MaybeUninit<T>`).
+// `T: ByteStable` has no `UnsafeCell`.
+unsafe impl<T: byte_stable::ByteStable, const N: usize> byte_stable::ByteStable for ArrayVec<T, N> {
+    const LAYOUT_PROOF: () = {
+        let () = T::LAYOUT_PROOF;
+        assert!(
+            size_of::<Self>() == size_of::<usize>() + size_of::<[T; N]>() &&
+                core::mem::offset_of!(Self, data) == size_of::<usize>(),
+            "ArrayVec<T, N> has padding and cannot be shipped as bytes"
+        );
+    };
+    const ALL_BYTES_INIT: bool = false;
+
+    #[inline]
+    fn is_valid(bytes: &[u8]) -> bool {
+        let () = Self::LAYOUT_PROOF;
+        if bytes.len() != size_of::<Self>() {
+            return false;
+        }
+        let len = usize::from_ne_bytes(bytes[..size_of::<usize>()].try_into().unwrap());
+        if len > N {
+            return false;
+        }
+        let elem_size = size_of::<T>();
+        if elem_size == 0 {
+            return len == 0 || T::is_valid(&bytes[size_of::<usize>()..size_of::<usize>()]);
+        }
+        let end = size_of::<usize>() + len * elem_size;
+        bytes[size_of::<usize>()..end].chunks_exact(elem_size).all(T::is_valid)
+    }
+
+    #[inline]
+    fn write_bytes(&self, dst: &mut [MaybeUninit<u8>]) {
+        let () = Self::LAYOUT_PROOF;
+        assert_eq!(dst.len(), size_of::<Self>());
+        let (len_dst, data_dst) = dst.split_at_mut(size_of::<usize>());
+        let len_bytes = self.len.to_ne_bytes();
+        // Safety: both sides are `size_of::<usize>()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                len_bytes.as_ptr().cast::<MaybeUninit<u8>>(),
+                len_dst.as_mut_ptr(),
+                size_of::<usize>(),
+            );
+        }
+        let elem_size = size_of::<T>();
+        if elem_size == 0 {
+            return;
+        }
+        let used = self.len * elem_size;
+        let (used_dst, tail_dst) = data_dst.split_at_mut(used);
+        if T::ALL_BYTES_INIT {
+            // Safety: `0..self.len` are initialized `T`s with all bytes
+            // initialized and no padding (`T::LAYOUT_PROOF` + `T::ALL_BYTES_INIT`).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.data.as_ptr().cast::<MaybeUninit<u8>>(),
+                    used_dst.as_mut_ptr(),
+                    used,
+                );
+            }
+        } else {
+            for (elem, chunk) in self.as_slice().iter().zip(used_dst.chunks_exact_mut(elem_size)) {
+                elem.write_bytes(chunk);
+            }
+        }
+        tail_dst.fill(MaybeUninit::new(0));
+    }
+}
+
 const MAX_SIZE: usize = u16::MAX as usize;
 
 impl<T: Copy, const N: usize> ArrayVec<T, N> {
@@ -896,6 +970,36 @@ mod tests {
     fn macro_trailing_comma() {
         let v: ArrayVec<u32, 4> = array_vec![1, 2,];
         assert_eq!(v.as_slice(), &[1, 2]);
+    }
+
+    #[test]
+    fn byte_stable_round_trip_and_validation() {
+        use byte_stable::{ByteStable, CastError, cast_slice, words_as_bytes_mut};
+
+        let mut v: ArrayVec<bool, 8> = ArrayVec::new();
+        v.push(true);
+        v.push(false);
+        v.push(true);
+        assert_eq!(v.pop(), Some(true));
+
+        let mut words = [0u64; 2];
+        let buf = words_as_bytes_mut(&mut words);
+        v.copy_to_bytes(buf);
+        let decoded = cast_slice::<ArrayVec<bool, 8>>(buf).unwrap();
+        assert_eq!(decoded, [v]);
+
+        // Arbitrary tail bytes past `len` (even invalid `bool` patterns) are valid.
+        buf[size_of::<usize>() + 2..].fill(0xff);
+        assert_eq!(cast_slice::<ArrayVec<bool, 8>>(buf).unwrap(), [v]);
+
+        // Invalid element inside `..len` is rejected.
+        buf[size_of::<usize>() + 1] = 2;
+        assert_eq!(cast_slice::<ArrayVec<bool, 8>>(buf), Err(CastError::Invalid { index: 0 }));
+
+        // `len > N` is rejected.
+        buf[size_of::<usize>() + 1] = 0;
+        buf[..size_of::<usize>()].copy_from_slice(&9usize.to_ne_bytes());
+        assert_eq!(cast_slice::<ArrayVec<bool, 8>>(buf), Err(CastError::Invalid { index: 0 }));
     }
 
     mod arraystr {

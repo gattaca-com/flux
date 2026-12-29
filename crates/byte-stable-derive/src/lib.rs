@@ -184,6 +184,8 @@ fn derive_struct(
         });
         quote!(#(#checks)&&*)
     };
+    let all_init = quote!(true #(&& <#tys as #root::ByteStable>::ALL_BYTES_INIT)*);
+    let write_body = struct_write_body(&members, root);
     // Item-level copy for non-generic types so the failure surfaces at `cargo
     // check`.
     let proof = quote!({
@@ -195,13 +197,56 @@ fn derive_struct(
         #eager
         unsafe impl #impl_generics #root::ByteStable for #name #ty_generics #where_clause {
             const LAYOUT_PROOF: () = #proof;
+            const ALL_BYTES_INIT: bool = #all_init;
 
             #[inline]
             fn is_valid(bytes: &[u8]) -> bool {
                 #body
             }
+
+            #[inline]
+            fn write_bytes(&self, dst: &mut [::core::mem::MaybeUninit<u8>]) {
+                #write_body
+            }
         }
     ))
+}
+
+fn struct_write_body(
+    members: &[(proc_macro2::TokenStream, syn::Type)],
+    root: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    if members.is_empty() {
+        return quote!(
+            let () = Self::LAYOUT_PROOF;
+            ::core::assert_eq!(dst.len(), 0);
+        );
+    }
+    let writes = members.iter().map(|(member, ty)| {
+        quote!(
+            <#ty as #root::ByteStable>::write_bytes(
+                &self.#member,
+                &mut dst[::core::mem::offset_of!(Self, #member)
+                    ..::core::mem::offset_of!(Self, #member) + ::core::mem::size_of::<#ty>()],
+            );
+        )
+    });
+    quote!(
+        let () = Self::LAYOUT_PROOF;
+        ::core::assert_eq!(dst.len(), ::core::mem::size_of::<Self>());
+        if Self::ALL_BYTES_INIT {
+            // Safety: `LAYOUT_PROOF` + `ALL_BYTES_INIT` + lengths match.
+            unsafe {
+                ::core::ptr::copy_nonoverlapping(
+                    ::core::ptr::from_ref(self).cast::<::core::mem::MaybeUninit<u8>>(),
+                    dst.as_mut_ptr(),
+                    ::core::mem::size_of::<Self>(),
+                );
+            }
+        } else {
+            #(#writes)*
+        }
+    )
 }
 
 fn derive_enum(

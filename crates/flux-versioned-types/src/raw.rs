@@ -538,23 +538,30 @@ struct ChunkedBytes {
 
 impl ChunkedBytes {
     #[inline]
-    fn extend(&mut self, bytes: &[u8]) {
-        self.len += bytes.len();
+    fn push<T: ByteStable>(&mut self, value: &T) {
+        self.len += size_of::<T>();
         if let Some(last) = self.chunks.back_mut() &&
-            last.capacity() - last.len() >= bytes.len()
+            last.capacity() - last.len() >= size_of::<T>()
         {
-            last.extend_from_slice(bytes);
+            Self::append(last, value);
             return;
         }
-        self.extend_new_chunk(bytes);
+        self.push_new_chunk(value);
     }
 
     #[cold]
-    fn extend_new_chunk(&mut self, bytes: &[u8]) {
-        let size = self.len.next_power_of_two().clamp(CHUNK_MIN, CHUNK_MAX).max(bytes.len());
+    fn push_new_chunk<T: ByteStable>(&mut self, value: &T) {
+        let size = self.len.next_power_of_two().clamp(CHUNK_MIN, CHUNK_MAX).max(size_of::<T>());
         let mut chunk = Vec::with_capacity(size);
-        chunk.extend_from_slice(bytes);
+        Self::append(&mut chunk, value);
         self.chunks.push_back(chunk);
+    }
+
+    #[inline]
+    fn append<T: ByteStable>(chunk: &mut Vec<u8>, value: &T) {
+        value.write_bytes(&mut chunk.spare_capacity_mut()[..size_of::<T>()]);
+        // Safety: `ByteStable::write_bytes` initialized all `size_of::<T>()` bytes.
+        unsafe { chunk.set_len(chunk.len() + size_of::<T>()) };
     }
 
     /// The next unread bytes, at most `max`; empty once all are consumed.
@@ -697,15 +704,15 @@ impl BlobCache {
             else {
                 return false;
             };
-            let meta_bytes = ByteStable::as_bytes(user_meta);
-            let comp_off = size_of::<BlobHeader>() + meta_bytes.len().next_multiple_of(ALIGN);
+            let meta_len = size_of::<U>();
+            let comp_off = size_of::<BlobHeader>() + meta_len.next_multiple_of(ALIGN);
             let leaf_off = buf.timestamps.len.next_multiple_of(buf.align as usize);
             let decompressed_len = leaf_off + buf.leaves.len;
             buf.pad = leaf_off - buf.timestamps.len;
             self.build.resize(comp_off);
             let tail = &mut self.build.as_mut_bytes()[size_of::<BlobHeader>()..comp_off];
-            tail[..meta_bytes.len()].copy_from_slice(meta_bytes);
-            tail[meta_bytes.len()..].fill(0);
+            user_meta.copy_to_bytes(&mut tail[..meta_len]);
+            tail[meta_len..].fill(0);
 
             let cctx = self.cctx.get_or_insert_with(CCtx::default);
             cctx.reset(ResetDirective::SessionAndParameters).expect("zstd cctx reset failed");
@@ -716,7 +723,7 @@ impl BlobCache {
 
             self.active.insert(ActiveFlush {
                 name,
-                meta_len: meta_bytes.len() as u32,
+                meta_len: meta_len as u32,
                 comp_off,
                 meta_type_hash: U::TYPE_HASH,
                 decompressed_len,
@@ -813,8 +820,8 @@ impl VisitorVersionedLeaf for Push<'_> {
             buf.publish_t_first = buf.publish_t_first.min(publish);
             buf.publish_t_last = buf.publish_t_last.max(publish);
         }
-        buf.timestamps.extend(ByteStable::as_bytes(&timestamp));
-        buf.leaves.extend(ByteStable::as_bytes(leaf));
+        buf.timestamps.push(&timestamp);
+        buf.leaves.push(leaf);
         buf.n_messages += 1;
     }
 }
