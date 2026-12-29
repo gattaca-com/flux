@@ -107,25 +107,24 @@ impl<T: Copy> Seqlock<T> {
     #[inline]
     pub fn read(&self, result: &mut T) -> Result<(), EmptyError> {
         // SAFETY: `MaybeUninit<T>` has identical layout to `T`. `read_uninit`
-        // returns `Err` only before writing any byte, cannot unwind, and
-        // returns `Ok` only after copying across an unchanged even version >= 2.
+        // copies raw bytes into `result` and returns `Ok` only after an
+        // unchanged even version >= 2.
         let dst = unsafe { &mut *std::ptr::from_mut(result).cast::<MaybeUninit<T>>() };
         self.read_uninit(dst)
     }
 
     #[inline(never)]
     pub(crate) fn read_uninit(&self, result: &mut MaybeUninit<T>) -> Result<(), EmptyError> {
-        let mut v1 = self.version.load(Ordering::Acquire);
-        if v1 < 2 {
-            return Err(EmptyError::Empty);
-        }
         loop {
-            if v1 & 1 != 0 || v1 < 2 {
+            let v1 = self.version.load(Ordering::Acquire);
+            if v1 < 2 {
+                return Err(EmptyError::Empty);
+            }
+            if v1 & 1 != 0 {
                 #[cfg(target_arch = "x86_64")]
                 unsafe {
                     std::arch::x86_64::_mm_pause();
                 }
-                v1 = self.version.load(Ordering::Acquire);
                 continue;
             }
             compiler_fence(Ordering::AcqRel);
@@ -144,7 +143,6 @@ impl<T: Copy> Seqlock<T> {
             unsafe {
                 std::arch::x86_64::_mm_pause();
             }
-            v1 = self.version.load(Ordering::Acquire);
         }
     }
 
