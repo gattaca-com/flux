@@ -6,8 +6,15 @@ use std::{
     },
 };
 
+struct Slot<T> {
+    /// Minimum position permitted to write into this slot; any stalled push
+    /// with `pos < min_writable_pos` was superseded by a newer push or `clear`.
+    min_writable_pos: usize,
+    item: Option<(usize, Arc<T>)>,
+}
+
 pub struct SharedVector<T> {
-    data: Box<[spin::RwLock<Option<Arc<T>>>]>,
+    data: Box<[spin::RwLock<Slot<T>>]>,
     next_position: AtomicUsize,
     start_clearing_position: AtomicUsize,
     mask: usize,
@@ -21,11 +28,12 @@ impl<T> Default for SharedVector<T> {
 
 impl<T> SharedVector<T> {
     pub fn with_capacity(capacity: usize) -> Self {
-        let real_size = capacity.next_power_of_two();
+        let real_size =
+            capacity.checked_next_power_of_two().expect("SharedVector capacity overflow");
         let mut uninit_data = Box::new_uninit_slice(real_size);
 
         for elem in &mut uninit_data {
-            elem.write(spin::RwLock::new(None));
+            elem.write(spin::RwLock::new(Slot { min_writable_pos: 0, item: None }));
         }
 
         let data = unsafe { uninit_data.assume_init() };
@@ -49,21 +57,26 @@ impl<T> SharedVector<T> {
     }
 
     #[inline]
-    fn is_outdated_position(&self, position: usize) -> bool {
-        position + self.capacity() < self.next_position.load(Ordering::Acquire)
+    fn write_slot(&self, current_position: usize, item: Option<Arc<T>>) {
+        let current_index = self.convert_to_index(current_position);
+        let current_address = unsafe { self.data.get_unchecked(current_index) };
+
+        let replaced = {
+            let mut guard = current_address.write();
+            if current_position >= guard.min_writable_pos {
+                guard.min_writable_pos = current_position.saturating_add(1);
+                std::mem::replace(&mut guard.item, item.map(|v| (current_position, v)))
+            } else {
+                None
+            }
+        };
+        drop(replaced);
     }
 
     #[inline]
     fn push_internal(&self, item: Option<Arc<T>>) -> usize {
-        let current_position = self.next_position.fetch_add(1, Ordering::Release);
-        let current_index = self.convert_to_index(current_position);
-        let current_address = unsafe { self.data.get_unchecked(current_index) };
-
-        {
-            let mut guard = current_address.write();
-            *guard = item;
-        }
-
+        let current_position = self.next_position.fetch_add(1, Ordering::AcqRel);
+        self.write_slot(current_position, item);
         current_position
     }
 
@@ -82,15 +95,11 @@ impl<T> SharedVector<T> {
         let index = self.convert_to_index(position);
         let position_address = unsafe { self.data.get_unchecked(index) };
 
-        let result;
-        {
-            let guard = position_address.read();
-            result = guard.as_ref().map(Arc::clone);
+        let guard = position_address.read();
+        match &guard.item {
+            Some((pos, value)) if *pos == position => Some(Arc::clone(value)),
+            _ => None,
         }
-        if self.is_outdated_position(position) {
-            return None;
-        }
-        result
     }
 
     /// Clears all items and invalidates existing indices, only objects that was
@@ -99,7 +108,11 @@ impl<T> SharedVector<T> {
     /// supports multiple push and get at the same time.
     #[inline]
     pub fn clear(&self) -> usize {
-        let last_pos = self.next_position.load(Ordering::Acquire);
+        self.clear_until(self.next_position.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn clear_until(&self, last_pos: usize) -> usize {
         let start_pos = max(
             last_pos.saturating_sub(self.capacity()),
             self.start_clearing_position.load(Ordering::Relaxed),
@@ -120,10 +133,16 @@ impl<T> SharedVector<T> {
         for i in start_pos..last_pos {
             let pos = self.convert_to_index(i);
             let current_address = unsafe { self.data.get_unchecked(pos) };
-            {
+            let dropped = {
                 let mut guard = current_address.write();
-                *guard = None;
-            }
+                guard.min_writable_pos = max(guard.min_writable_pos, last_pos);
+                if guard.item.as_ref().is_some_and(|(p, _)| *p < last_pos) {
+                    guard.item.take()
+                } else {
+                    None
+                }
+            };
+            drop(dropped);
         }
 
         // Clear called only from single thread, so we can use relaxed ordering.
@@ -430,5 +449,92 @@ mod tests {
             success_read_rate,
             read_count.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn test_paused_push_does_not_overwrite_newer_lap_or_resurrect_after_clear() {
+        let vector = SharedVector::with_capacity(1);
+
+        // Producer A claims position 0 and pauses before writing the slot.
+        let pos_a = vector.next_position.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(pos_a, 0);
+
+        // Producer B claims position 1 (same slot 0) and completes.
+        let pos_b = vector.push(200);
+        assert_eq!(pos_b, 1);
+
+        // Producer A resumes; its stale write must be ignored.
+        vector.write_slot(pos_a, Some(Arc::new(100)));
+        assert!(vector.get(0).is_none());
+        assert_eq!(*vector.get(1).unwrap(), 200);
+        assert!(vector.get(2).is_none());
+        assert!(vector.get(usize::MAX).is_none());
+
+        // Producer C claims position 2 and pauses; clear() advances past 2.
+        let pos_c = vector.next_position.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(pos_c, 2);
+        vector.clear();
+        assert!(vector.get(1).is_none());
+
+        // Producer C resumes after clear(); it must not resurrect position 2.
+        vector.write_slot(pos_c, Some(Arc::new(300)));
+        assert!(vector.get(2).is_none());
+    }
+
+    #[test]
+    fn test_clear_preserves_concurrent_newer_push() {
+        let vector = SharedVector::with_capacity(1);
+        assert_eq!(vector.push(10), 0);
+
+        // Simulate clear() taking `last_pos = 1`, a newer push(1) completing on
+        // the same slot before clear() visits slot 0, and clear() finishing.
+        let last_pos = vector.next_position.load(Ordering::Acquire);
+        assert_eq!(last_pos, 1);
+        let newer = vector.push(20);
+        assert_eq!(newer, 1);
+
+        assert_eq!(vector.clear_until(last_pos), 0);
+        assert_eq!(*vector.get(1).unwrap(), 20);
+    }
+
+    #[test]
+    fn test_multi_producer_capacity_one_never_returns_wrong_position() {
+        const PRODUCERS: usize = 4;
+        const READERS: usize = 4;
+        const PER_PRODUCER: usize = 50_000;
+
+        let vector = Arc::new(SharedVector::with_capacity(1));
+        let done = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        thread::scope(|s| {
+            for _ in 0..PRODUCERS {
+                let vector = Arc::clone(&vector);
+                let max_seen = Arc::clone(&max_seen);
+                let done = Arc::clone(&done);
+                s.spawn(move || {
+                    for _ in 0..PER_PRODUCER {
+                        let pos = vector.next_position.fetch_add(1, Ordering::AcqRel);
+                        vector.write_slot(pos, Some(Arc::new(pos)));
+                        max_seen.fetch_max(pos, Ordering::Release);
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                });
+            }
+
+            for _ in 0..READERS {
+                let vector = Arc::clone(&vector);
+                let max_seen = Arc::clone(&max_seen);
+                let done = Arc::clone(&done);
+                s.spawn(move || {
+                    while done.load(Ordering::Acquire) < PRODUCERS {
+                        let pos = max_seen.load(Ordering::Acquire);
+                        if let Some(val) = vector.get(pos) {
+                            assert_eq!(*val, pos);
+                        }
+                    }
+                });
+            }
+        });
     }
 }

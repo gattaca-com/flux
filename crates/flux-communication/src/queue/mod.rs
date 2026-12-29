@@ -494,8 +494,13 @@ impl<T: Copy> InnerQueue<T> {
         match self.header.queue_type {
             QueueType::Unknown => panic!("Unknown queue"),
             QueueType::MPMC => {
+                // Monotonic target version: a newer lap can advance past a
+                // stalled pre-CAS ticket and the stale writer drops its write
+                // instead of clobbering newer payloads.
                 let next_count = self.header.count.fetch_add(1, Ordering::AcqRel);
-                self.load(next_count & mask).write(item);
+                let shift = mask.count_ones();
+                let target = ((next_count >> shift) as u64).wrapping_mul(2).wrapping_add(2);
+                self.load(next_count & mask).write_for_target_version(item, target);
                 next_count
             }
             QueueType::SPMC => {
@@ -597,6 +602,7 @@ impl<T: Copy> InnerQueue<T> {
                 if curt.elapsed() > MAX_CHECK_TIME {
                     return Err(QueueError::ElementPoisoned(i));
                 }
+                std::hint::spin_loop();
             }
         }
         Ok(())

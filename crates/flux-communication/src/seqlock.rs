@@ -43,9 +43,15 @@ impl<T: Copy> Seqlock<T> {
         result: &mut T,
         expected_version: u64,
     ) -> Result<(), ReadError> {
+        if expected_version < 2 || expected_version & 1 != 0 {
+            return Err(ReadError::Empty);
+        }
         let v1 = self.version.load(Ordering::Acquire);
         if v1 < expected_version {
             return Err(ReadError::Empty);
+        }
+        if v1 > expected_version {
+            return Err(ReadError::SpedPast);
         }
 
         self.read_validated(result, expected_version)
@@ -82,13 +88,22 @@ impl<T: Copy> Seqlock<T> {
             if v1 < 2 {
                 return Err(EmptyError::Empty);
             }
+            if v1 & 1 != 0 {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    std::arch::x86_64::_mm_pause();
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                std::hint::spin_loop();
+                continue;
+            }
             compiler_fence(Ordering::AcqRel);
             unsafe {
                 *result = *self.data.get();
             }
             compiler_fence(Ordering::AcqRel);
             let v2 = self.version.load(Ordering::Acquire);
-            if v1 == v2 && v1 & 1 == 0 {
+            if v1 == v2 {
                 return Ok(());
             }
             #[cfg(target_arch = "x86_64")]
@@ -163,6 +178,9 @@ impl<T: Copy> Seqlock<T> {
 
     #[inline(never)]
     pub fn write_at_version(&self, data: &T, current_version: u64) -> bool {
+        if current_version & 1 != 0 {
+            return false;
+        }
         // Increment the sequence number. At this point, the number will be odd,
         // which will force readers to spin until we finish writing.
         let Ok(v) = self.version.compare_exchange(
@@ -174,17 +192,53 @@ impl<T: Copy> Seqlock<T> {
             return false;
         };
 
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
-        if v > 1 {
-            unsafe { *self.data.get() = *data };
-        } else {
-            unsafe { std::ptr::write(self.data.get(), *data) }
-        }
+        compiler_fence(Ordering::AcqRel);
+        unsafe { std::ptr::write(self.data.get(), *data) };
         compiler_fence(Ordering::AcqRel);
         self.version.store(v.wrapping_add(2), Ordering::Release);
         true
+    }
+
+    /// Claims the slot monotonically for even `target` (`>= 2`), copies `data`,
+    /// and publishes `target`.
+    ///
+    /// If a newer lap has already claimed (`>= target - 1`) or published
+    /// (`>= target`) the slot, the stale write is dropped without touching
+    /// `data` or `version`. If an older lap is mid-copy (odd `< target - 1`),
+    /// waits for that copy to finish before claiming the slot.
+    #[inline(never)]
+    pub(crate) fn write_for_target_version(&self, data: &T, target: u64) {
+        debug_assert!(target >= 2 && target & 1 == 0);
+        let in_progress = target.wrapping_sub(1);
+        let mut v = target.wrapping_sub(2);
+        let mut spins = 0u32;
+        loop {
+            match self.version.compare_exchange_weak(
+                v,
+                in_progress,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => v = cur,
+            }
+            while v < in_progress && v & 1 == 1 {
+                spins = spins.wrapping_add(1);
+                if spins.trailing_zeros() >= 6 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+                v = self.version.load(Ordering::Acquire);
+            }
+            if v >= in_progress {
+                return;
+            }
+        }
+        compiler_fence(Ordering::AcqRel);
+        unsafe { std::ptr::write(self.data.get(), *data) };
+        compiler_fence(Ordering::AcqRel);
+        self.version.store(target, Ordering::Release);
     }
 
     #[inline(never)]

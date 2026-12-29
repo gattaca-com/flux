@@ -358,3 +358,80 @@ fn broadcast_cursor_advances_without_rmw() {
     let collab = ConsumerBare::new_collaborative_test(q, "broadcast_cursor_advances_without_rmw");
     assert!(!collab.exclusive_cursor);
 }
+
+#[test]
+fn mpmc_stalled_lap0_producer_cannot_overwrite_lap1_payload() {
+    let q = Queue::<u64>::new(2, QueueType::MPMC);
+    let inner: &super::InnerQueue<u64> = &q;
+    let mut p = Producer::from(q);
+
+    // Producer A claims ticket 0 (slot 0, lap 0) and stalls before touching the
+    // slot.
+    let ticket_a = inner.header.count.fetch_add(1, Ordering::AcqRel);
+    assert_eq!(ticket_a, 0);
+
+    // Producer B claims ticket 1 (slot 1, lap 0) and completes normally.
+    p.produce(&101);
+    assert_eq!(inner.load(1).version.load(Ordering::Acquire), 2);
+
+    // Producer C claims ticket 2 (slot 0, lap 1): advances slot 0 directly from
+    // 0 -> 3 -> 4 without blocking on abandoned/stalled ticket 0.
+    p.produce(&200);
+    assert_eq!(inner.load(0).version.load(Ordering::Acquire), 4);
+
+    // Producer A resumes after lap 1 has already published slot 0: its stale
+    // lap-0 write (target = 2) must be dropped without overwriting 200 or
+    // advancing the version past 4.
+    inner.load(0).write_for_target_version(&100, 2);
+    assert_eq!(inner.load(0).version.load(Ordering::Acquire), 4);
+
+    let mut got = 0xDEADu64;
+    assert_eq!(inner.load(0).read_with_version(&mut got, 2), Err(ReadError::SpedPast));
+    assert_eq!(got, 0xDEAD, "early SpedPast must not clobber destination");
+    assert_eq!(inner.load(0).read_with_version(&mut got, 3), Err(ReadError::Empty));
+    assert!(!inner.load(0).write_at_version(&999, 3));
+
+    inner.load(0).read_with_version(&mut got, 4).unwrap();
+    assert_eq!(got, 200);
+}
+
+#[test]
+fn mpmc_small_ring_multi_producer_wrap_preserves_lap_versions() {
+    use std::num::NonZeroU64;
+
+    const PRODUCERS: usize = 4;
+    const PER_PRODUCER: usize = 20_000;
+
+    let q = Queue::<NonZeroU64>::new(2, QueueType::MPMC);
+    let inner: &super::InnerQueue<NonZeroU64> = &q;
+    let done = std::sync::atomic::AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        for tid in 0..PRODUCERS {
+            let mut p = Producer::from(q);
+            let done_ref = &done;
+            s.spawn(move || {
+                for i in 0..PER_PRODUCER {
+                    let val = NonZeroU64::new(((tid as u64 + 1) << 32) | (i as u64 + 1)).unwrap();
+                    p.produce(&val);
+                }
+                done_ref.fetch_add(1, Ordering::Release);
+            });
+        }
+        let mut consumer = ConsumerBare::new_broadcast_test(q);
+        let mut msg = NonZeroU64::MIN;
+        while done.load(Ordering::Acquire) < PRODUCERS {
+            if consumer.try_consume(&mut msg) == Err(ReadError::SpedPast) {
+                consumer.reset();
+            }
+            let _ = inner.load(0).read(&mut msg);
+        }
+    });
+
+    assert_eq!(inner.count(), PRODUCERS * PER_PRODUCER);
+    for slot in 0..2 {
+        let v = inner.load(slot).version.load(Ordering::Acquire);
+        assert_eq!(v & 1, 0, "slot {slot} left odd at {v}");
+        assert_eq!(v, (PRODUCERS * PER_PRODUCER) as u64);
+    }
+}
