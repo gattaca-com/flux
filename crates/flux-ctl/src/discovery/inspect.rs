@@ -3,11 +3,11 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
+    os::unix::fs::FileExt,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
-#[cfg(target_os = "linux")]
-use std::{fs::File, os::unix::fs::FileExt, path::Path};
 
 pub use flux_communication::is_pid_alive;
 use flux_communication::{ShmemKind, array::ArrayHeader, queue::QueueHeader};
@@ -118,23 +118,12 @@ impl PoisonInfo {
     /// a `repr(C, align(64))` header followed by `Seqlock<T>` slots where the
     /// first 8 bytes of each slot are the `AtomicU64` version.
     pub fn check(entry: &DiscoveredEntry) -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            let backing_path = entry.backing_path()?;
-            match entry.kind {
-                ShmemKind::Queue => Self::check_queue_file(&backing_path),
-                ShmemKind::SeqlockArray => Self::check_array_file(&backing_path),
-                _ => None,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let os_id = os_id_from_entry(entry)?;
-            match entry.kind {
-                ShmemKind::Queue => Self::check_queue(&os_id),
-                ShmemKind::SeqlockArray => Self::check_array(&os_id),
-                _ => None,
-            }
+        let os_id = os_id_from_entry(entry)?;
+        let file = File::open(entry.backing_path()?).ok()?;
+        match entry.kind {
+            ShmemKind::Queue => Self::check_queue(&os_id, &file),
+            ShmemKind::SeqlockArray => Self::check_array(&os_id, &file),
+            _ => None,
         }
     }
 
@@ -153,72 +142,7 @@ impl PoisonInfo {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn check_queue_file(backing_path: &Path) -> Option<Self> {
-        const HEADER_SIZE: usize = std::mem::size_of::<QueueHeader>();
-
-        let file = File::open(backing_path).ok()?;
-        let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        if file_len < HEADER_SIZE {
-            return None;
-        }
-
-        let mut raw = Box::<QueueHeader>::new_uninit();
-        let bytes = unsafe {
-            raw.as_mut_ptr().write_bytes(0, 1);
-            std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), HEADER_SIZE)
-        };
-        file.read_exact_at(bytes, 0).ok()?;
-        // `QueueHeader::queue_type` is `#[repr(u8)]` at offset 0 (0..=2).
-        if bytes[0] > 2 {
-            return None;
-        }
-        let header = unsafe { raw.assume_init_ref() };
-        if !header.is_initialized() || header.elsize == 0 {
-            return None;
-        }
-
-        let n_slots = header.mask.checked_add(1)?;
-        let elsize = header.elsize;
-        let total_buf = n_slots.checked_mul(elsize)?;
-        if HEADER_SIZE.checked_add(total_buf)? > file_len {
-            return None;
-        }
-
-        Self::scan_seqlock_slots_pread(&file, HEADER_SIZE as u64, n_slots, elsize)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn check_array_file(backing_path: &Path) -> Option<Self> {
-        const HEADER_SIZE: usize = std::mem::size_of::<ArrayHeader>();
-
-        let file = File::open(backing_path).ok()?;
-        let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        if file_len < HEADER_SIZE {
-            return None;
-        }
-
-        let mut raw = std::mem::MaybeUninit::<ArrayHeader>::zeroed();
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr().cast::<u8>(), HEADER_SIZE) };
-        file.read_exact_at(bytes, 0).ok()?;
-        let header = unsafe { raw.assume_init_ref() };
-        if !header.is_initialized() || header.elsize == 0 {
-            return None;
-        }
-
-        let n_slots = header.bufsize;
-        let elsize = header.elsize;
-        let total_buf = n_slots.checked_mul(elsize)?;
-        if HEADER_SIZE.checked_add(total_buf)? > file_len {
-            return None;
-        }
-
-        Self::scan_seqlock_slots_pread(&file, HEADER_SIZE as u64, n_slots, elsize)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn check_queue(os_id: &str) -> Option<Self> {
+    fn check_queue(os_id: &str, file: &File) -> Option<Self> {
         const HEADER_SIZE: usize = std::mem::size_of::<QueueHeader>();
 
         let shmem = ShmemConf::new().os_id(os_id).open().ok()?;
@@ -235,21 +159,17 @@ impl PoisonInfo {
             return None;
         }
 
-        let n_slots = header.mask + 1;
+        let n_slots = header.mask.checked_add(1)?;
         let elsize = header.elsize;
 
-        if HEADER_SIZE + n_slots * elsize > shmem_len {
+        if n_slots.checked_mul(elsize)?.checked_add(HEADER_SIZE)? > shmem_len {
             return None;
         }
 
-        let buf_base = unsafe { base.add(HEADER_SIZE) };
-        let buf_remaining = shmem_len - HEADER_SIZE;
-        // shmem must stay alive while scan_seqlock_slots reads the raw ptr.
-        Self::scan_seqlock_slots(buf_base, n_slots, elsize, buf_remaining)
+        Self::scan_seqlock_slots(file, HEADER_SIZE as u64, n_slots, elsize)
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn check_array(os_id: &str) -> Option<Self> {
+    fn check_array(os_id: &str, file: &File) -> Option<Self> {
         const HEADER_SIZE: usize = std::mem::size_of::<ArrayHeader>();
 
         let shmem = ShmemConf::new().os_id(os_id).open().ok()?;
@@ -269,14 +189,11 @@ impl PoisonInfo {
         let n_slots = header.bufsize;
         let elsize = header.elsize;
 
-        if HEADER_SIZE + n_slots * elsize > shmem_len {
+        if n_slots.checked_mul(elsize)?.checked_add(HEADER_SIZE)? > shmem_len {
             return None;
         }
 
-        let buf_base = unsafe { base.add(HEADER_SIZE) };
-        let buf_remaining = shmem_len - HEADER_SIZE;
-        // shmem must stay alive while scan_seqlock_slots reads the raw ptr.
-        Self::scan_seqlock_slots(buf_base, n_slots, elsize, buf_remaining)
+        Self::scan_seqlock_slots(file, HEADER_SIZE as u64, n_slots, elsize)
     }
 
     fn check_queue_quick(os_id: &str) -> Option<bool> {
@@ -361,10 +278,15 @@ impl PoisonInfo {
         Some(version2 & 1 != 0) // Still odd = poisoned
     }
 
+    /// Walk `n_slots` seqlock slots starting at `buf_offset` with stride
+    /// `elsize`, reading the version at offset 0 of each slot.
+    ///
+    /// Two snapshot reads separated by a yield — if a slot's version is odd in
+    /// both reads it's stuck (poisoned).
+    ///
     /// Reads via `pread` so sparse tmpfs holes in `/dev/shm` do not fault in
     /// physical pages.
-    #[cfg(target_os = "linux")]
-    fn scan_seqlock_slots_pread(
+    fn scan_seqlock_slots(
         file: &File,
         buf_offset: u64,
         n_slots: usize,
@@ -432,62 +354,6 @@ impl PoisonInfo {
         let mut n_poisoned = 0;
         for &i in &odd_slots {
             if read_version(i).is_some_and(|v| v & 1 != 0) {
-                n_poisoned += 1;
-                if first_slot.is_none() {
-                    first_slot = Some(i);
-                }
-            }
-        }
-
-        if n_poisoned > 0 {
-            Some(Self { n_poisoned, first_slot: first_slot.unwrap(), total_slots: n_slots })
-        } else {
-            None
-        }
-    }
-
-    /// Walk `n_slots` seqlock slots starting at `buf_base` with stride
-    /// `elsize`, reading the `AtomicU64` version at offset 0 of each slot.
-    ///
-    /// Two snapshot reads separated by a yield — if a slot's version is odd in
-    /// both reads it's stuck (poisoned).
-    #[cfg(not(target_os = "linux"))]
-    fn scan_seqlock_slots(
-        buf_base: *mut u8,
-        n_slots: usize,
-        elsize: usize,
-        buf_remaining: usize,
-    ) -> Option<Self> {
-        if elsize < std::mem::size_of::<AtomicU64>() {
-            return None;
-        }
-
-        let mut odd_slots: Vec<usize> = Vec::new();
-        for i in 0..n_slots {
-            if i * elsize + std::mem::size_of::<AtomicU64>() > buf_remaining {
-                break;
-            }
-            #[allow(clippy::cast_ptr_alignment)]
-            let version_ptr = unsafe { buf_base.add(i * elsize) } as *const AtomicU64;
-            let v = unsafe { &*version_ptr }.load(Ordering::Acquire);
-            if v & 1 != 0 {
-                odd_slots.push(i);
-            }
-        }
-
-        if odd_slots.is_empty() {
-            return None;
-        }
-
-        std::thread::yield_now();
-
-        let mut first_slot = None;
-        let mut n_poisoned = 0;
-        for &i in &odd_slots {
-            #[allow(clippy::cast_ptr_alignment)]
-            let version_ptr = unsafe { buf_base.add(i * elsize) } as *const AtomicU64;
-            let v = unsafe { &*version_ptr }.load(Ordering::Acquire);
-            if v & 1 != 0 {
                 n_poisoned += 1;
                 if first_slot.is_none() {
                     first_slot = Some(i);
@@ -675,101 +541,62 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
-    use std::{os::unix::fs::MetadataExt, sync::atomic::AtomicUsize};
+    use std::os::unix::fs::MetadataExt;
 
     use super::*;
 
-    struct ShmemCleanup(PathBuf);
-    impl Drop for ShmemCleanup {
-        fn drop(&mut self) {
-            if let Ok(mut shmem) = ShmemConf::new().flink(&self.0).open() {
-                shmem.set_owner(true);
-            }
-        }
-    }
-
-    fn make_entry(kind: ShmemKind, flink: &Path, backing: PathBuf, size: usize) -> DiscoveredEntry {
-        DiscoveredEntry {
-            kind,
-            app_name: "test".to_owned(),
-            type_name: "Test".to_owned(),
-            flink: flink.to_string_lossy().into_owned(),
-            elem_size: 0,
-            capacity: 0,
-            queue_writes: None,
-            queue_fill: None,
-            backing_path: Some(backing),
-            backing_size: size,
-            poison_quick: None,
-        }
-    }
-
     #[test]
-    fn poison_check_does_not_fault_sparse_shm_pages() {
-        let tmp = tempfile::tempdir().unwrap();
-        let flink = tmp.path().join("SparseQueue");
-        let _cleanup = ShmemCleanup(flink.clone());
+    fn poison_check_finds_late_slot_without_faulting_sparse_pages() {
+        const HEADER_SIZE: usize = std::mem::size_of::<QueueHeader>();
 
-        let n_slots = 1 << 18; // 262,144 slots * 64B = 16 MiB
-        let elsize = 64usize;
-        let total_size = std::mem::size_of::<QueueHeader>() + n_slots * elsize;
-
-        let mut shmem = ShmemConf::new().size(total_size).flink(&flink).create().unwrap();
-        #[allow(clippy::cast_ptr_alignment)]
-        let header = unsafe { &mut *shmem.as_ptr().cast::<QueueHeader>() };
-        header.elsize = elsize;
-        header.mask = n_slots - 1;
-        header.count = AtomicUsize::new(0);
-        unsafe { *shmem.as_ptr().add(1) = 1 };
-        shmem.set_owner(false);
-        drop(shmem);
-
-        let backing = resolve_backing_path(flink.to_str().unwrap()).unwrap();
-        let blocks_before = std::fs::metadata(&backing).unwrap().blocks();
-        let entry = make_entry(ShmemKind::Queue, &flink, backing.clone(), total_size);
-
-        assert!(PoisonInfo::check(&entry).is_none());
-
-        let blocks_after = std::fs::metadata(&backing).unwrap().blocks();
-        assert_eq!(
-            blocks_after, blocks_before,
-            "poison scan allocated sparse /dev/shm pages ({blocks_before} -> {blocks_after} 512B blocks)"
-        );
-    }
-
-    #[test]
-    fn poison_check_detects_poisoned_slots_for_small_and_large_elements() {
-        for (elsize, n_slots, poisoned_slot) in [(64usize, 1024usize, 777usize), (8192, 16, 11)] {
+        // 16 MiB each; element sizes cover the chunked and per-slot reads.
+        for (elsize, n_slots, poisoned_slot) in
+            [(64usize, 1usize << 18, (1usize << 18) - 3), (8192, 2048, 2045)]
+        {
             let tmp = tempfile::tempdir().unwrap();
-            let flink = tmp.path().join(format!("Poisoned_{elsize}"));
-            let _cleanup = ShmemCleanup(flink.clone());
-
-            let header_size = std::mem::size_of::<QueueHeader>();
-            let total_size = header_size + n_slots * elsize;
-            let mut shmem = ShmemConf::new().size(total_size).flink(&flink).create().unwrap();
+            let flink = tmp.path().join("SparseQueue");
+            // Owns the segment: dropping it unlinks the backing file.
+            let shmem = ShmemConf::new()
+                .size(HEADER_SIZE + n_slots * elsize)
+                .flink(&flink)
+                .create()
+                .unwrap();
+            let base = shmem.as_ptr();
             #[allow(clippy::cast_ptr_alignment)]
-            let header = unsafe { &mut *shmem.as_ptr().cast::<QueueHeader>() };
-            header.elsize = elsize;
-            header.mask = n_slots - 1;
-            header.count = AtomicUsize::new(poisoned_slot + 1);
             unsafe {
-                *shmem.as_ptr().add(1) = 1;
-                #[allow(clippy::cast_ptr_alignment)]
-                let ver_ptr =
-                    shmem.as_ptr().add(header_size + poisoned_slot * elsize).cast::<AtomicU64>();
-                (*ver_ptr).store(3, Ordering::Release);
+                let header = &mut *base.cast::<QueueHeader>();
+                header.elsize = elsize;
+                header.mask = n_slots - 1;
+                // `is_initialized` is private, at byte 1.
+                *base.add(1) = 1;
+                let version = base.add(HEADER_SIZE + poisoned_slot * elsize).cast::<AtomicU64>();
+                (*version).store(3, Ordering::Release);
             }
-            shmem.set_owner(false);
-            drop(shmem);
 
-            let backing = resolve_backing_path(flink.to_str().unwrap()).unwrap();
-            let entry = make_entry(ShmemKind::Queue, &flink, backing, total_size);
+            let entry = DiscoveredEntry {
+                kind: ShmemKind::Queue,
+                app_name: "test".to_owned(),
+                type_name: "Test".to_owned(),
+                flink: flink.to_string_lossy().into_owned(),
+                elem_size: elsize,
+                capacity: n_slots,
+                queue_writes: None,
+                queue_fill: None,
+                backing_path: resolve_backing_path(flink.to_str().unwrap()),
+                backing_size: shmem.len(),
+                poison_quick: None,
+            };
+            let blocks = || std::fs::metadata(entry.backing_path().unwrap()).unwrap().blocks();
+
+            let blocks_before = blocks();
             let info = PoisonInfo::check(&entry).expect("should detect poisoned slot");
-            assert_eq!(info.n_poisoned, 1);
-            assert_eq!(info.first_slot, poisoned_slot);
-            assert_eq!(info.total_slots, n_slots);
+            assert_eq!(
+                (info.n_poisoned, info.first_slot, info.total_slots),
+                (1, poisoned_slot, n_slots)
+            );
+            assert_eq!(blocks(), blocks_before, "scan allocated sparse pages (elsize {elsize})");
         }
     }
 }
