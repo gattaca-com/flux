@@ -1,9 +1,4 @@
-use std::{
-    borrow::Borrow,
-    ops::{Deref, DerefMut},
-    path::Path,
-    ptr::NonNull,
-};
+use std::{borrow::Borrow, ops::Deref, path::Path, ptr::NonNull};
 
 use flux_utils::{
     directories::{local_share_dir, shmem_dir_data_with_base},
@@ -18,13 +13,13 @@ pub struct ShmemData<T> {
     inner: NonNull<T>,
 }
 
-impl<T: Default> ShmemData<T> {
+impl<T: Default + Sync> ShmemData<T> {
     pub fn new(app_name: &str) -> Result<Self, ShmemError> {
         Self::open_or_init(app_name, T::default)
     }
 }
 
-impl<T> ShmemData<T> {
+impl<T: Sync> ShmemData<T> {
     pub fn open_or_init(app_name: &str, init_f: impl FnOnce() -> T) -> Result<Self, ShmemError> {
         Self::open_or_init_with_base_dir(local_share_dir(), app_name, init_f)
     }
@@ -120,6 +115,22 @@ impl<T> ShmemData<T> {
         NonNull::new(shmem_ptr)
             .expect("shmem pointer is null somehow. Probably regression in shared_memory crate.")
     }
+}
+
+impl<T> ShmemData<T> {
+    /// Returns a mutable reference to the shared-memory value.
+    ///
+    /// # Safety
+    ///
+    /// `ShmemData<T>` is `Clone`, `Sync`, and backed by shared memory, so other
+    /// handles (including clones on the same thread) or processes may map the
+    /// same allocation. The caller must ensure no other handle, thread, or
+    /// process reads or writes the mapping for the duration of the returned
+    /// `&mut T`.
+    #[inline]
+    pub unsafe fn as_mut(&mut self) -> &mut T {
+        unsafe { self.inner.as_mut() }
+    }
 
     pub fn copy_ptr(&self) -> Self {
         Self { inner: self.inner }
@@ -138,8 +149,8 @@ impl<T: std::fmt::Debug> std::fmt::Debug for ShmemData<T> {
     }
 }
 
-unsafe impl<T: Send> Send for ShmemData<T> {}
-unsafe impl<T: Sync> Sync for ShmemData<T> {}
+unsafe impl<T: Send + Sync> Send for ShmemData<T> {}
+unsafe impl<T: Send + Sync> Sync for ShmemData<T> {}
 
 impl<T> Borrow<T> for ShmemData<T> {
     fn borrow(&self) -> &T {
@@ -152,14 +163,6 @@ impl<T> Deref for ShmemData<T> {
 
     fn deref(&self) -> &Self::Target {
         unsafe { self.inner.as_ref() }
-    }
-}
-
-// TODO: should probably favour an explicit method for mutable access. Something
-// like get_mut.
-impl<T> DerefMut for ShmemData<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.inner.as_mut() }
     }
 }
 
@@ -227,7 +230,7 @@ mod tests {
                     .collect();
                 threads.into_iter().map(|t| t.join().unwrap()).collect()
             });
-            attached[0].0[0] = 9;
+            unsafe { attached[0].as_mut() }.0[0] = 9;
             assert!(attached.iter().all(|a| a.0[0] == 9));
             crate::cleanup_shmem(dir.path());
         }

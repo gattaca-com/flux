@@ -135,7 +135,7 @@ where
     let (q, ptr) = queue::Flink(&flink_path).create_or_open::<T, _>(
         total,
         |ptr, mapped_len| {
-            let q = queue::Queue::<T>::from_raw_validated(ptr, mapped_len, real_len)?;
+            let q = queue::Queue::<T>::from_raw_validated(ptr, mapped_len, real_len, Some(typ))?;
             // The dcache offset and capacity derive from the slot count and mtu.
             if q.n_slots() != real_len || mapped_len != segment_size {
                 return Err(QueueError::SizeChanged(mapped_len, segment_size));

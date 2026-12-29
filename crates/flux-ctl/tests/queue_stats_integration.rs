@@ -1,7 +1,10 @@
 // Integration test to verify queue stats are correctly read during discovery
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flux_communication::queue::QueueHeader;
+use flux_communication::{
+    cleanup_flink,
+    queue::{Queue, QueueHeader, QueueType},
+};
 use flux_ctl::discovery::{read_consumer_groups, scan_base_dir};
 use shared_memory::ShmemConf;
 use tempfile::tempdir;
@@ -102,24 +105,9 @@ fn consumer_groups_readable_from_shmem() {
     std::fs::create_dir_all(&flink_dir).unwrap();
     let flink_path = flink_dir.join("Events");
 
-    let mut shmem = ShmemConf::new()
-        .size(std::mem::size_of::<QueueHeader>() + 2048)
-        .flink(&flink_path)
-        .create()
-        .unwrap();
-
-    // Initialize a valid queue header.
-    #[allow(clippy::cast_ptr_alignment)]
-    let header = unsafe { &mut *shmem.as_ptr().cast::<QueueHeader>() };
-    header.elsize = 64;
-    header.mask = 127; // capacity = 128
-    header.count = AtomicUsize::new(5000);
-
-    // Mark initialized.
-    unsafe {
-        let is_init_ptr = shmem.as_ptr().add(1);
-        *is_init_ptr = 1;
-    }
+    let _queue = Queue::<u64>::create_or_open_shared(&flink_path, 128, QueueType::SPMC);
+    let header = QueueHeader::open_shared(&flink_path).unwrap();
+    header.count.store(5000, Ordering::Relaxed);
 
     // Register two consumer groups and set their cursors.
     let cursor_a = header.find_or_insert_group("builder.events.broadcast");
@@ -127,10 +115,6 @@ fn consumer_groups_readable_from_shmem() {
 
     let cursor_b = header.find_or_insert_group("relay.events.collab");
     unsafe { &*cursor_b }.store(4800, Ordering::Relaxed);
-
-    // Keep shmem alive but don't unlink on drop — the read function opens
-    // by flink.
-    shmem.set_owner(false);
 
     // ── Read back through the discovery API ───────────────────────────
     let flink_str = flink_path.to_str().unwrap();
@@ -150,9 +134,7 @@ fn consumer_groups_readable_from_shmem() {
     assert_eq!(entries[0].queue_writes, Some(5000));
 
     // Cleanup.
-    if let Ok(mut shmem) = ShmemConf::new().flink(&flink_path).open() {
-        shmem.set_owner(true);
-    }
+    let _ = cleanup_flink(&flink_path);
 }
 
 /// Smoke test: `read_consumer_groups` returns empty vec for non-existent

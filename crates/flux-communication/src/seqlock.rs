@@ -98,10 +98,20 @@ impl<T: Copy> Seqlock<T> {
         }
     }
 
+    /// Returns a mutable reference to the inner payload if the slot has ever
+    /// been written.
+    ///
+    /// # Safety
+    ///
+    /// The caller must establish happens-before synchronization with any prior
+    /// writer (in particular [`Self::write_unpoison`], which finishes with a
+    /// `Relaxed` store), ensure no concurrent readers or writers access this
+    /// seqlock while the returned `&mut T` is alive, and ensure the slot is not
+    /// currently poisoned mid-write.
     #[inline]
     #[allow(clippy::mut_from_ref)]
-    pub fn view_unsafe(&self) -> Result<&mut T, ReadError> {
-        if self.was_ever_written() {
+    pub unsafe fn view_unsafe(&self) -> Result<&mut T, ReadError> {
+        if self.version.load(Ordering::Acquire) > 1 {
             Ok(unsafe { &mut *self.data.get() })
         } else {
             Err(ReadError::Empty)

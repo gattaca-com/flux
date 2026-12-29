@@ -17,19 +17,32 @@ pub struct ArrayHeader {
 }
 
 impl ArrayHeader {
-    pub fn from_ptr(ptr: *mut u8) -> &'static mut Self {
+    /// Casts a raw mapping pointer to a mutable [`ArrayHeader`] reference.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be non-null, properly aligned for `ArrayHeader`, valid for
+    /// reads and writes for `'static`, and exclusively borrowed for the
+    /// lifetime of the returned reference.
+    pub unsafe fn from_ptr(ptr: *mut u8) -> &'static mut Self {
         #[allow(clippy::cast_ptr_alignment)]
         unsafe {
             &mut *ptr.cast::<Self>()
         }
     }
 
-    pub fn open_shared<S: AsRef<Path>>(path: S) -> Result<&'static mut Self, ShmemError> {
+    pub fn open_shared<S: AsRef<Path>>(path: S) -> Result<&'static Self, QueueError> {
         let path = path.as_ref();
         let shmem = ShmemConf::new().flink(path).open()?;
+        if shmem.len() < std::mem::size_of::<Self>() {
+            return Err(QueueError::TooSmall);
+        }
         let ptr = shmem.as_ptr();
         std::mem::forget(shmem);
-        Ok(Self::from_ptr(ptr))
+        // SAFETY: `shmem` is page-aligned, at least `size_of::<Self>()` bytes,
+        // and leaked for `'static`.
+        #[allow(clippy::cast_ptr_alignment)]
+        Ok(unsafe { &*ptr.cast::<Self>() })
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -73,11 +86,11 @@ impl<T: Copy> InnerSeqlockArray<T> {
     }
 
     #[allow(dead_code)]
-    fn from_initialized_ptr(ptr: *mut ArrayHeader) -> *const Self {
+    fn from_initialized_ptr(ptr: *const ArrayHeader) -> *const Self {
         unsafe {
             let len = (*ptr).bufsize;
             // TODO @lopo: I think this is slightly wrong
-            std::ptr::slice_from_raw_parts_mut(ptr.cast::<Seqlock<T>>(), len) as *const Self
+            std::ptr::slice_from_raw_parts(ptr.cast::<Seqlock<T>>(), len) as *const Self
         }
     }
 
@@ -109,9 +122,17 @@ impl<T: Copy> InnerSeqlockArray<T> {
         lock.read(result)
     }
 
+    /// Returns a mutable reference to slot `pos` if it has ever been written.
+    ///
+    /// # Safety
+    ///
+    /// `pos` must be `< self.len()`, no concurrent readers or writers may
+    /// access slot `pos` while the returned `&mut T` is alive, and the slot
+    /// must not be poisoned mid-write.
     #[inline]
-    pub fn view_unsafe(&self, pos: usize) -> Result<&mut T, ReadError> {
-        self.load(pos).view_unsafe()
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn view_unsafe(&self, pos: usize) -> Result<&mut T, ReadError> {
+        unsafe { self.load(pos).view_unsafe() }
     }
 
     #[inline]
@@ -160,7 +181,6 @@ impl<T: Copy> InnerSeqlockArray<T> {
         shmem_flink: P,
         len: usize,
     ) -> Result<*const Self, QueueError> {
-        use shared_memory::{ShmemConf, ShmemError};
         match ShmemConf::new().size(Self::size_of(len)).flink(&shmem_flink).create() {
             Ok(shmem) => {
                 let ptr = shmem.as_ptr();
@@ -201,7 +221,10 @@ impl<T: Copy> InnerSeqlockArray<T> {
         if shmem.len() < std::mem::size_of::<ArrayHeader>() {
             return Err(QueueError::TooSmall);
         }
-        let header = ArrayHeader::from_ptr(shmem.as_ptr());
+        // SAFETY: `shmem` length was checked above and the shared reference
+        // does not outlive `shmem` on error paths.
+        #[allow(clippy::cast_ptr_alignment)]
+        let header = unsafe { &*shmem.as_ptr().cast::<ArrayHeader>() };
         if !header.is_initialized() {
             return Err(QueueError::UnInitialized);
         }
@@ -216,8 +239,10 @@ impl<T: Copy> InnerSeqlockArray<T> {
         if required.is_none_or(|required| shmem.len() < required) {
             return Err(QueueError::TooSmall);
         }
+        #[allow(clippy::cast_ptr_alignment)]
+        let header_ptr = shmem.as_ptr().cast::<ArrayHeader>().cast_const();
         std::mem::forget(shmem);
-        Ok(Self::from_initialized_ptr(header))
+        Ok(Self::from_initialized_ptr(header_ptr))
     }
 
     fn clear(&self) {
@@ -263,8 +288,8 @@ impl<T: Copy> SeqlockArray<T> {
     }
 }
 
-unsafe impl<T> Send for SeqlockArray<T> {}
-unsafe impl<T> Sync for SeqlockArray<T> {}
+unsafe impl<T: Send> Send for SeqlockArray<T> {}
+unsafe impl<T: Send> Sync for SeqlockArray<T> {}
 
 impl<T> Borrow<InnerSeqlockArray<T>> for SeqlockArray<T> {
     fn borrow(&self) -> &InnerSeqlockArray<T> {
@@ -318,7 +343,12 @@ mod tests {
             SeqlockArray::<[u64; 16]>::open_shared(&path),
             Err(QueueError::ElementSizeChanged(..))
         ));
-        ArrayHeader::open_shared(&path).unwrap().bufsize = 1 << 20;
+        let shmem = shared_memory::ShmemConf::new().flink(&path).open().unwrap();
+        #[allow(clippy::cast_ptr_alignment)]
+        unsafe {
+            (*shmem.as_ptr().cast::<ArrayHeader>()).bufsize = 1 << 20;
+        }
+        drop(shmem);
         assert!(matches!(SeqlockArray::<u64>::open_shared(&path), Err(QueueError::TooSmall)));
         crate::cleanup_flink(&path).unwrap();
     }

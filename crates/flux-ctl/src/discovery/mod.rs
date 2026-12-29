@@ -280,11 +280,18 @@ impl ShmemCache {
         if !header.is_initialized() {
             return Vec::new();
         }
+        if header.identity().is_none() {
+            tracing::debug!(
+                flink,
+                "skipping consumer groups: queue header version or magic is incompatible"
+            );
+            return Vec::new();
+        }
         header
             .active_groups()
             .into_iter()
             .map(|(label, cursor)| ConsumerGroupInfo {
-                label: label.to_owned(),
+                label: label.as_str().to_owned(),
                 cursor,
                 msgs_per_sec: None,
             })

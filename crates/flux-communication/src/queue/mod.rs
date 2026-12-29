@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering, fence},
     },
     time::{Duration, Instant},
 };
@@ -74,9 +74,39 @@ fn pid_from_label(label: &str) -> Option<u32> {
 
 /// Check whether a process with the given PID is still alive.
 ///
-/// Uses `/proc/<pid>` on Linux which avoids requiring the `libc` crate.
+/// Uses `kill(pid, 0)` on Unix (treating `EPERM` as alive) so it avoids
+/// filesystem I/O and works off Linux and under `hidepid`.
 fn is_pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_t <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH))
+}
+
+/// Liveness check for contended lock reclamation. Extends [`is_pid_alive`] on
+/// Linux with a `/proc/<pid>/stat` check so unreaped zombies (`Z`/`X`) do not
+/// stall lock recovery.
+fn is_lock_holder_alive(pid: u32) -> bool {
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let state = stat
+            .rfind(')')
+            .and_then(|idx| stat[idx + 1..].trim_start().as_bytes().first().copied());
+        if matches!(state, Some(b'Z' | b'X' | b'x')) {
+            return false;
+        }
+    }
+    true
 }
 
 mod segment;
@@ -92,7 +122,7 @@ use crate::{
     error::{EmptyError, QueueError, ReadError},
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum QueueType {
     Unknown,
@@ -116,16 +146,112 @@ pub struct AlignedCursor {
 // Older layouts keep a group label length (<= 64) at the magic's offset, so
 // their segments never validate.
 const QUEUE_MAGIC: u64 = 0xF1C0_9E0E_7A5E_D1D5;
-const HEADER_VERSION: u32 = 1;
+const HEADER_VERSION: u32 = 2;
+
+#[repr(C)]
+struct AtomicGroupLabel {
+    /// Even = stable (`0` = empty or published); odd = write in progress.
+    seq: AtomicU32,
+    len: AtomicU32,
+    bytes: [AtomicU8; GROUP_LABEL_LEN],
+}
+
+impl std::fmt::Debug for AtomicGroupLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.read() {
+            Some(label) => f.debug_tuple("AtomicGroupLabel").field(&label.as_str()).finish(),
+            None => f.write_str("AtomicGroupLabel(<empty>)"),
+        }
+    }
+}
+
+impl AtomicGroupLabel {
+    fn read(&self) -> Option<ArrayStr<GROUP_LABEL_LEN>> {
+        // Bounded spin so a process that died mid-write cannot hang observers.
+        for _ in 0..64 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let len = self.len.load(Ordering::Relaxed) as usize;
+            if len == 0 {
+                fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == s1 {
+                    return None;
+                }
+                continue;
+            }
+            if len > GROUP_LABEL_LEN {
+                return None;
+            }
+            let mut buf = [0u8; GROUP_LABEL_LEN];
+            for (dst, src) in buf[..len].iter_mut().zip(self.bytes[..len].iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return std::str::from_utf8(&buf[..len]).ok().map(ArrayStr::from_str_truncate);
+            }
+        }
+        None
+    }
+
+    fn is_in_progress(&self) -> bool {
+        self.seq.load(Ordering::Acquire) & 1 != 0
+    }
+
+    /// Publishes `key` and runs `before_publish` inside the odd-sequence write
+    /// window so concurrent readers never pair the new label with stale cursor
+    /// state. Caller must hold `group_lock`.
+    fn write_with<R>(
+        &self,
+        key: ArrayStr<GROUP_LABEL_LEN>,
+        before_publish: impl FnOnce() -> R,
+    ) -> R {
+        // `| 1` keeps an already-odd sequence (from a crashed writer) odd until
+        // the closing `wrapping_add(1)` publishes an even version.
+        let odd = self.seq.load(Ordering::Relaxed) | 1;
+        self.seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+        let src = key.as_str().as_bytes();
+        self.len.store(src.len() as u32, Ordering::Relaxed);
+        for (dst, &b) in self.bytes.iter().zip(src.iter()) {
+            dst.store(b, Ordering::Relaxed);
+        }
+        let result = before_publish();
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+        result
+    }
+}
+
+static LOCAL_GROUP_LOCK: Mutex<()> = Mutex::new(());
+
+struct GroupLockGuard<'a> {
+    header: &'a QueueHeader,
+    holder: u32,
+    _local: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for GroupLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.header.group_lock.compare_exchange(
+            self.holder,
+            0,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
 
 #[derive(Debug)]
 #[repr(C, align(64))]
 pub struct QueueHeader {
     pub queue_type: QueueType,   // 1
     is_initialized: AtomicU8,    // 2 — Release-stored once every other field is written
-    group_lock: AtomicU8,        // 3  — spinlock protecting group label search/insert
-    signal_on_produce: AtomicU8, // 4 — produces wake parked tile threads (`park` feature)
-    _pad1: [u8; 4],              // 8
+    signal_on_produce: AtomicU8, // 3 — produces wake parked tile threads (`park` feature)
+    _pad1: u8,                   // 4
+    group_lock: AtomicU32,       // 8 — holder PID (0 = unlocked)
     pub elsize: usize,           // 16
     pub mask: usize,             // 24
     pub count: AtomicUsize,      // 32
@@ -135,7 +261,7 @@ pub struct QueueHeader {
     header_version: u32,         // 60
     creator_pid: u32,            /* 64 */
 
-    group_labels: [ArrayStr<GROUP_LABEL_LEN>; MAX_GROUPS],
+    group_labels: [AtomicGroupLabel; MAX_GROUPS],
     group_cursors: [AlignedCursor; MAX_GROUPS],
 }
 
@@ -172,7 +298,14 @@ impl QueueHeader {
         self.len() == 0
     }
 
-    pub fn from_ptr(ptr: *mut u8) -> &'static mut Self {
+    /// Casts a raw mapping pointer to a mutable [`QueueHeader`] reference.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be non-null, 64-byte aligned, valid for reads and writes for
+    /// `'static`, and not aliased by any other `&QueueHeader` or
+    /// `&mut QueueHeader`.
+    pub unsafe fn from_ptr(ptr: *mut u8) -> &'static mut Self {
         #[allow(clippy::cast_ptr_alignment)]
         unsafe {
             &mut *ptr.cast::<Self>()
@@ -196,22 +329,29 @@ impl QueueHeader {
         })
     }
 
-    pub fn open_shared<S: AsRef<Path>>(path: S) -> Result<&'static mut Self, QueueError> {
-        Flink(path.as_ref()).open(|ptr, len| {
+    pub fn open_shared<S: AsRef<Path>>(path: S) -> Result<&'static Self, QueueError> {
+        let ptr = Flink(path.as_ref()).open(|ptr, len| {
             let header = Self::from_mapping(ptr, len)?;
             header.check_layout()?;
-            Ok(header)
-        })
+            #[allow(clippy::cast_ptr_alignment)]
+            Ok(ptr.cast::<Self>().cast_const())
+        })?;
+        // SAFETY: `Flink::open` validated `len >= size_of::<Self>()` and leaked
+        // the page-aligned mapping for `'static`.
+        Ok(unsafe { &*ptr })
     }
 
     /// The header of a mapping of `len` bytes at `ptr`, once its creator
     /// finished initialising it. Creators initialise under the directory lock
     /// every opener takes, so an uninitialised header was abandoned.
-    fn from_mapping(ptr: *mut u8, len: usize) -> Result<&'static mut Self, QueueError> {
+    fn from_mapping<'a>(ptr: *const u8, len: usize) -> Result<&'a Self, QueueError> {
         if len < size_of::<Self>() {
             return Err(QueueError::TooSmall);
         }
-        let header = Self::from_ptr(ptr);
+        // SAFETY: `len >= size_of::<Self>()` and shm mappings are page-aligned;
+        // callers tie `'a` to the live mapping.
+        #[allow(clippy::cast_ptr_alignment)]
+        let header = unsafe { &*ptr.cast::<Self>() };
         if !header.is_initialized() {
             return Err(QueueError::UnInitialized);
         }
@@ -253,6 +393,7 @@ impl QueueHeader {
         type_hash: u64,
         elsize: usize,
         min_len: usize,
+        expected_type: Option<QueueType>,
     ) -> Result<(), QueueError> {
         self.check_layout()?;
         // Read as a byte: the segment may hold a value that is no `QueueType`.
@@ -262,6 +403,11 @@ impl QueueHeader {
             .any(|t| t as u8 == queue_type)
         {
             return Err(QueueError::UnInitialized);
+        }
+        if let Some(expected) = expected_type &&
+            self.queue_type != expected
+        {
+            return Err(QueueError::QueueTypeChanged(self.queue_type, expected));
         }
         if self.type_hash != type_hash {
             return Err(QueueError::TypeHashChanged(self.type_hash, type_hash));
@@ -279,33 +425,87 @@ impl QueueHeader {
         Ok(())
     }
 
-    /// Acquire `group_lock`, spinning until it is free.
+    /// Acquires `group_lock` by recording this process's PID (assuming all
+    /// processes sharing the segment live in the same PID namespace).
     ///
-    /// If the lock has been held for longer than `LOCK_TIMEOUT` the holder has
-    /// most likely crashed without releasing it (shared-memory was not cleaned
-    /// up).  In that case we force-clear the lock and re-acquire it.
-    fn acquire_group_lock(&self) {
-        const LOCK_TIMEOUT: Duration = Duration::from_millis(100);
-        let mut deadline = Instant::now() + LOCK_TIMEOUT;
+    /// Intra-process callers serialize on `LOCAL_GROUP_LOCK` first, so seeing
+    /// our own PID in `group_lock` proves a prior instance with the same PID
+    /// died holding the lock (e.g. a container restart) and is reclaimed
+    /// immediately. Dead peer PIDs (including Linux zombies) are reclaimed
+    /// after `DEAD_CHECK_INTERVAL`, and a bounded `STALE_LOCK_TIMEOUT` guards
+    /// against PID reuse or cross-namespace crashes.
+    fn lock_groups(&self) -> GroupLockGuard<'_> {
+        const DEAD_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+        const STALE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+        let local = LOCAL_GROUP_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let me = current_pid().max(1);
+        if self.group_lock.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return GroupLockGuard { header: self, holder: me, _local: local };
+        }
+
+        let mut observed_holder = 0u32;
+        let mut observed_since = Instant::now();
+        let mut next_check = observed_since + DEAD_CHECK_INTERVAL;
+        let mut spins = 0u32;
         loop {
-            if self.group_lock.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            match self.group_lock.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed)
             {
-                return;
+                Ok(_) => return GroupLockGuard { header: self, holder: me, _local: local },
+                Err(0) => std::hint::spin_loop(),
+                Err(holder) if holder == me => {
+                    // No other thread in this process can hold `group_lock` while
+                    // `LOCAL_GROUP_LOCK` is held, so `holder == me` is stale.
+                    let _ = self.group_lock.compare_exchange(
+                        holder,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    observed_holder = 0;
+                }
+                Err(holder) => {
+                    if holder == observed_holder {
+                        spins = spins.wrapping_add(1);
+                        if spins.trailing_zeros() >= 6 {
+                            std::thread::yield_now();
+                            let now = Instant::now();
+                            if now >= next_check {
+                                let timed_out =
+                                    now.duration_since(observed_since) >= STALE_LOCK_TIMEOUT;
+                                if timed_out || !is_lock_holder_alive(holder) {
+                                    if timed_out {
+                                        tracing::warn!(
+                                            holder,
+                                            "reclaiming stale queue group lock after timeout"
+                                        );
+                                    }
+                                    let _ = self.group_lock.compare_exchange(
+                                        holder,
+                                        0,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    );
+                                    observed_holder = 0;
+                                } else {
+                                    next_check = now + DEAD_CHECK_INTERVAL;
+                                }
+                            }
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        observed_holder = holder;
+                        observed_since = Instant::now();
+                        next_check = observed_since + DEAD_CHECK_INTERVAL;
+                        spins = 0;
+                    }
+                }
             }
-            if Instant::now() >= deadline {
-                // Previous holder crashed — clear the stale lock and try once more.
-                self.group_lock.store(0, Ordering::Release);
-                deadline = Instant::now() + LOCK_TIMEOUT;
-            }
-            std::hint::spin_loop();
         }
     }
 
-    fn release_group_lock(&self) {
-        self.group_lock.store(0, Ordering::Release);
-    }
-
-    pub fn find_or_insert_group(&mut self, key: &str) -> *const AtomicUsize {
+    pub fn find_or_insert_group(&self, key: &str) -> *const AtomicUsize {
         self.find_or_insert_group_at(key, false, |_| 0).0
     }
 
@@ -314,74 +514,52 @@ impl QueueHeader {
     /// existing slot keeps its value. `initial` runs under the lock, so it
     /// must only compute.
     fn find_or_insert_group_at(
-        &mut self,
+        &self,
         key: &str,
         lazy: bool,
         initial: impl FnOnce(usize) -> usize,
     ) -> (*const AtomicUsize, Option<usize>) {
         let key = ArrayStr::<GROUP_LABEL_LEN>::from_str_truncate(key);
-
-        self.acquire_group_lock();
+        let _guard = self.lock_groups();
 
         // 1. Exact match — reuse the existing slot
         for i in 0..MAX_GROUPS {
-            if self.group_labels[i] == key {
+            if !self.group_labels[i].is_in_progress() && self.group_labels[i].read() == Some(key) {
                 if lazy {
                     self.group_cursors[i].is_lazy.store(1, Ordering::Relaxed);
                 }
-                self.release_group_lock();
                 return (&raw const self.group_cursors[i].cursor, None);
             }
         }
+        // 2. Empty, abandoned mid-write, or dead-PID slot
         for i in 0..MAX_GROUPS {
-            // 2. Empty slot
-            if self.group_labels[i] == ArrayStr::<GROUP_LABEL_LEN>::new() {
-                self.group_labels[i] = key;
-                let start = initial(self.count.load(Ordering::Relaxed));
-                self.group_cursors[i].cursor.store(start, Ordering::Relaxed);
-                self.group_cursors[i].is_lazy.store(u8::from(lazy), Ordering::Relaxed);
-                self.release_group_lock();
-                return (&raw const self.group_cursors[i].cursor, Some(start));
-            }
-            // 3. Slot owned by a dead process — reclaim it
-            if let Some(pid) = pid_from_label(self.group_labels[i].as_str()) &&
-                !is_pid_alive(pid)
-            {
-                self.group_labels[i] = key;
-                let start = initial(self.count.load(Ordering::Relaxed));
-                self.group_cursors[i].cursor.store(start, Ordering::Relaxed);
-                self.group_cursors[i].is_lazy.store(u8::from(lazy), Ordering::Relaxed);
-                self.release_group_lock();
+            let reclaimable = self.group_labels[i].is_in_progress() ||
+                self.group_labels[i].read().is_none_or(|existing| {
+                    pid_from_label(existing.as_str()).is_some_and(|pid| !is_pid_alive(pid))
+                });
+            if reclaimable {
+                let start = self.group_labels[i].write_with(key, || {
+                    let start = initial(self.count.load(Ordering::Relaxed));
+                    self.group_cursors[i].cursor.store(start, Ordering::Relaxed);
+                    self.group_cursors[i].is_lazy.store(u8::from(lazy), Ordering::Relaxed);
+                    start
+                });
                 return (&raw const self.group_cursors[i].cursor, Some(start));
             }
         }
 
-        self.release_group_lock();
         panic!("no group slots available (max {MAX_GROUPS} groups)");
     }
 
-    /// Returns all non-empty consumer group slots as `(label, cursor_value)`
+    /// Returns all active consumer group slots as owned `(label, cursor_value)`
     /// pairs.
-    ///
-    /// Queues created by older flux versions may not have the `group_labels`
-    /// region initialised — the raw `ArrayStr::len` field will contain
-    /// garbage.  We detect this (`len > GROUP_LABEL_LEN`) and bail early
-    /// with an empty vec instead of letting `from_raw_parts` abort.
-    pub fn active_groups(&self) -> Vec<(&str, usize)> {
+    pub fn active_groups(&self) -> Vec<(ArrayStr<GROUP_LABEL_LEN>, usize)> {
         let mut out = Vec::new();
         for i in 0..MAX_GROUPS {
-            let label = &self.group_labels[i];
-
-            // Guard: if the stored length exceeds the fixed-size buffer the
-            // memory is uninitialised / from an incompatible header layout.
-            if label.len() > GROUP_LABEL_LEN {
-                return out;
-            }
-
-            if !label.is_empty() &&
-                pid_from_label(self.group_labels[i].as_str()).is_none_or(is_pid_alive)
-            {
-                let label = label.as_str();
+            let Some(label) = self.group_labels[i].read() else {
+                continue;
+            };
+            if pid_from_label(label.as_str()).is_none_or(is_pid_alive) {
                 let cursor = self.group_cursors[i].cursor.load(Ordering::Relaxed);
                 out.push((label, cursor));
             }
@@ -392,17 +570,10 @@ impl QueueHeader {
     pub fn max_writable_msgs_without_speeding_past(&self) -> usize {
         let mut min_cursor = self.count.load(Ordering::Relaxed);
         for i in 0..MAX_GROUPS {
-            let label = &self.group_labels[i];
-
-            // Guard: if the stored length exceeds the fixed-size buffer the
-            // memory is uninitialised / from an incompatible header layout.
-            if label.len() > GROUP_LABEL_LEN {
-                return self.len();
-            }
-
-            if !label.is_empty() &&
-                pid_from_label(self.group_labels[i].as_str()).is_none_or(is_pid_alive)
-            {
+            let Some(label) = self.group_labels[i].read() else {
+                continue;
+            };
+            if pid_from_label(label.as_str()).is_none_or(is_pid_alive) {
                 let slot = &self.group_cursors[i];
                 let cursor = slot.cursor.load(Ordering::Relaxed);
                 let unread_from = if slot.is_lazy.load(Ordering::Relaxed) != 0 {
@@ -612,22 +783,23 @@ impl<T: Copy + TypeHash> InnerQueue<T> {
         let len = len.next_power_of_two();
         Flink(shmem_file).create_or_open::<T, _>(
             Self::size_of(len),
-            |ptr, mapped_len| Self::open_initialized(ptr, mapped_len, len),
+            |ptr, mapped_len| Self::open_initialized(ptr, mapped_len, len, Some(typ)),
             |ptr| Self::from_uninitialized_ptr(ptr, len, typ, T::TYPE_HASH),
         )
     }
 
     fn open_shared(shmem_file: &Path) -> Result<*const Self, QueueError> {
         // min_len 0: any length the creator chose is fine for an attach-only open.
-        Flink(shmem_file).open(|ptr, mapped_len| Self::open_initialized(ptr, mapped_len, 0))
+        Flink(shmem_file).open(|ptr, mapped_len| Self::open_initialized(ptr, mapped_len, 0, None))
     }
 
     fn open_initialized(
         ptr: *mut u8,
         mapped_len: usize,
         min_len: usize,
+        expected_type: Option<QueueType>,
     ) -> Result<*const Self, QueueError> {
-        let q = Self::open_validated(ptr, mapped_len, min_len)?;
+        let q = Self::open_validated(ptr, mapped_len, min_len, expected_type)?;
         unsafe { (*q).check_poison() }?;
         Ok(q)
     }
@@ -637,16 +809,23 @@ impl<T: Copy + TypeHash> InnerQueue<T> {
         ptr: *mut u8,
         mapped_len: usize,
         min_len: usize,
+        expected_type: Option<QueueType>,
     ) -> Result<*const Self, QueueError> {
         let header = QueueHeader::from_mapping(ptr, mapped_len)?;
-        header.validate(mapped_len, T::TYPE_HASH, size_of::<Seqlock<T>>(), min_len)?;
+        header.validate(
+            mapped_len,
+            T::TYPE_HASH,
+            size_of::<Seqlock<T>>(),
+            min_len,
+            expected_type,
+        )?;
         Ok(std::ptr::slice_from_raw_parts_mut(ptr, header.len()) as *const Self)
     }
 }
 
 #[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl<T> Send for InnerQueue<T> {}
-unsafe impl<T> Sync for InnerQueue<T> {}
+unsafe impl<T: Send> Send for InnerQueue<T> {}
+unsafe impl<T: Send> Sync for InnerQueue<T> {}
 
 impl<T: std::fmt::Debug> std::fmt::Debug for InnerQueue<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -679,7 +858,7 @@ impl<T: Copy> Queue<T> {
         lazy: bool,
         initial: impl FnOnce(usize) -> usize,
     ) -> (*const AtomicUsize, Option<usize>) {
-        unsafe { &mut *self.inner.cast_mut() }.header.find_or_insert_group_at(key, lazy, initial)
+        self.header.find_or_insert_group_at(key, lazy, initial)
     }
 
     /// Record the current count as this mapping's session start, for
@@ -717,16 +896,17 @@ impl<T: Copy> Queue<T> {
         unsafe { (*cursor).fetch_max(head, Ordering::Relaxed) };
     }
 
-    pub fn active_groups(&self) -> Vec<(&str, usize)> {
+    pub fn active_groups(&self) -> Vec<(ArrayStr<GROUP_LABEL_LEN>, usize)> {
         self.header.active_groups()
     }
 }
 
 impl<T: Copy + TypeHash> Queue<T> {
     /// Opens the queue at `shmem_file`, creating it if missing. A segment
-    /// whose layout does not match `T`, or with a slot its writer died
-    /// mid-write, is replaced when no other process maps it. On Linux, while
-    /// others do, this panics and names them; elsewhere it cannot see them.
+    /// whose layout or [`QueueType`] does not match, or with a slot its writer
+    /// died mid-write, is replaced when no other process maps it. On Linux,
+    /// while others do, this panics and names them; elsewhere it cannot see
+    /// them.
     pub fn create_or_open_shared<P: AsRef<Path>>(
         shmem_file: P,
         len: usize,
@@ -759,13 +939,14 @@ impl<T: Copy + TypeHash> Queue<T> {
         ptr: *mut u8,
         mapped_len: usize,
         len: usize,
+        expected_type: Option<QueueType>,
     ) -> Result<Self, QueueError> {
-        Ok(Self { inner: InnerQueue::<T>::open_validated(ptr, mapped_len, len)? })
+        Ok(Self { inner: InnerQueue::<T>::open_validated(ptr, mapped_len, len, expected_type)? })
     }
 }
 
-unsafe impl<T> Send for Queue<T> {}
-unsafe impl<T> Sync for Queue<T> {}
+unsafe impl<T: Send> Send for Queue<T> {}
+unsafe impl<T: Send> Sync for Queue<T> {}
 
 impl<T> Borrow<InnerQueue<T>> for Queue<T> {
     fn borrow(&self) -> &InnerQueue<T> {
@@ -856,7 +1037,7 @@ pub struct ConsumerBare<T> {
     queue: Queue<T>,              // 72 fat ptr: (usize, pointer)
 }
 
-unsafe impl<T> Send for ConsumerBare<T> {}
+unsafe impl<T: Send> Send for ConsumerBare<T> {}
 
 impl<T: Copy> ConsumerBare<T> {
     pub fn new(queue: Queue<T>, label: &'static str) -> Self {
@@ -906,15 +1087,27 @@ impl<T: Copy> ConsumerBare<T> {
         count & self.mask
     }
 
-    pub fn set_collaborative_cursor(&mut self, cursor: *const AtomicUsize) {
+    /// Sets the shared collaborative cursor pointer for this consumer.
+    ///
+    /// # Safety
+    ///
+    /// `cursor` must be non-null, properly aligned for `AtomicUsize`, and
+    /// remain valid for atomic reads and writes for the lifetime of this
+    /// consumer and any copies made from it (`ConsumerBare` is `Copy`).
+    pub unsafe fn set_collaborative_cursor(&mut self, cursor: *const AtomicUsize) {
         self.cursor = cursor;
         self.exclusive_cursor = false;
     }
 
     /// Moves this consumer to the queue's head, skipping every message it
-    /// hasn't read, and returns that count. Its broadcast cursor must exist.
+    /// hasn't read, and returns that count. Its cursor must be initialized
+    /// (not unsubscribed or in lazy collaborative mode).
     #[inline]
     pub fn reset(&mut self) -> usize {
+        assert!(
+            !self.cursor.is_null() && self.pos != usize::MAX,
+            "reset requires an initialized non-lazy consumer cursor"
+        );
         let count = self.queue.count();
         self.set_broadcast_pos(count);
         count
@@ -1020,9 +1213,19 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     fn try_init_broadcast(&mut self) {
-        if self.cursor.is_null() {
-            self.init_broadcast();
+        if self.pos == usize::MAX {
+            self.init_broadcast_or_panic();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_broadcast_or_panic(&mut self) {
+        assert!(
+            self.cursor.is_null(),
+            "cannot use broadcast reads on a consumer with a collaborative cursor"
+        );
+        self.init_broadcast();
     }
 
     #[inline(never)]
@@ -1062,14 +1265,19 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     pub fn try_init_collaborative(&mut self) {
-        if self.cursor.is_null() {
-            self.init_collaborative();
+        if self.pos == usize::MAX {
+            self.init_collaborative_or_panic();
         }
-        debug_assert_ne!(
-            self.pos,
-            usize::MAX,
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_collaborative_or_panic(&mut self) {
+        assert!(
+            self.cursor.is_null(),
             "cannot mix lazy and eager collaborative reads on the same consumer"
         );
+        self.init_collaborative();
     }
 
     #[inline]
@@ -1171,7 +1379,7 @@ impl<T: Copy> ConsumerBare<T> {
         if self.exclusive_cursor {
             return self.try_consume_with_epoch(el);
         }
-        debug_assert_eq!(
+        assert_eq!(
             self.pos,
             usize::MAX,
             "cannot mix eager and lazy collaborative reads on the same consumer"
@@ -1241,18 +1449,15 @@ impl<T: Copy> ConsumerBare<T> {
         self.label = group_label;
     }
 
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn init_header(consumer_ptr: *mut Self, queue: Queue<T>, label: &'static str) {
+    /// Initializes a `ConsumerBare<T>` in place at `consumer_ptr`.
+    ///
+    /// # Safety
+    ///
+    /// `consumer_ptr` must be non-null, properly aligned, and valid for writes
+    /// to an uninitialized `ConsumerBare<T>`.
+    pub unsafe fn init_header(consumer_ptr: *mut Self, queue: Queue<T>, label: &'static str) {
         unsafe {
-            (*consumer_ptr).pos = usize::MAX;
-            (*consumer_ptr).expected_version = 0;
-            (*consumer_ptr).mask = queue.header.mask;
-            (*consumer_ptr).shift = (queue.header.mask + 1).trailing_zeros() as u8;
-            (*consumer_ptr).cursor = std::ptr::null();
-            (*consumer_ptr).exclusive_cursor = false;
-            (*consumer_ptr).start = None;
-            (*consumer_ptr).label = label;
-            (*consumer_ptr).queue = queue;
+            consumer_ptr.write(Self::new(queue, label));
         }
     }
 

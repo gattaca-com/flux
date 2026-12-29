@@ -29,6 +29,8 @@ pub enum QueueError {
     HeaderVersionChanged(u32, u32),
     #[error("Element type hash changed from {0:#018x} to {1:#018x}")]
     TypeHashChanged(u64, u64),
+    #[error("Queue type changed from {0:?} to {1:?}")]
+    QueueTypeChanged(crate::queue::QueueType, crate::queue::QueueType),
     #[error(
         "Element size changed from {0} to {1}. Need to reinit the queue after detaching processes"
     )]

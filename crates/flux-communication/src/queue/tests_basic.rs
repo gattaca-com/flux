@@ -164,11 +164,11 @@ fn active_groups_round_trip() {
     assert_eq!(groups.len(), 2);
 
     let (label_a, val_a) = &groups[0];
-    assert_eq!(*label_a, "app.stream.broadcast");
+    assert_eq!(label_a.as_str(), "app.stream.broadcast");
     assert_eq!(*val_a, 42);
 
     let (label_b, val_b) = &groups[1];
-    assert_eq!(*label_b, "relay.stream.collab");
+    assert_eq!(label_b.as_str(), "relay.stream.collab");
     assert_eq!(*val_b, 100);
 
     // Same key returns existing slot — no duplicate.
@@ -183,20 +183,27 @@ fn validate_rejects_overflowing_length_and_undefined_queue_type() {
     let header: &mut QueueHeader = &mut unsafe { &mut *q.inner.cast_mut() }.header;
     let (hash, elsize) = (header.type_hash, header.elsize);
     let mapped_len = std::mem::size_of::<QueueHeader>() + header.size_of();
-    assert!(header.validate(mapped_len, hash, elsize, 0).is_ok());
+    assert!(header.validate(mapped_len, hash, elsize, 0, Some(QueueType::SPMC)).is_ok());
+    assert!(matches!(
+        header.validate(mapped_len, hash, elsize, 0, Some(QueueType::MPMC)),
+        Err(QueueError::QueueTypeChanged(QueueType::SPMC, QueueType::MPMC))
+    ));
 
     let mask = header.mask;
     header.mask = usize::MAX >> 1;
-    assert!(matches!(header.validate(mapped_len, hash, elsize, 0), Err(QueueError::TooSmall)));
+    assert!(matches!(
+        header.validate(mapped_len, hash, elsize, 0, None),
+        Err(QueueError::TooSmall)
+    ));
     header.mask = usize::MAX;
     assert!(matches!(
-        header.validate(mapped_len, hash, elsize, 0),
+        header.validate(mapped_len, hash, elsize, 0, None),
         Err(QueueError::LengthNotPowerOfTwo)
     ));
     header.mask = mask;
 
     unsafe { (&raw mut header.queue_type).cast::<u8>().write(3) };
-    assert!(header.validate(mapped_len, hash, elsize, 0).is_err());
+    assert!(header.validate(mapped_len, hash, elsize, 0, None).is_err());
 }
 
 #[test]
@@ -240,7 +247,7 @@ fn dead_pid_slot_reclaimed() {
 
     let groups = header.active_groups();
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].0, "app.new.broadcast");
+    assert_eq!(groups[0].0.as_str(), "app.new.broadcast");
 }
 
 #[test]
@@ -357,4 +364,81 @@ fn broadcast_cursor_advances_without_rmw() {
 
     let collab = ConsumerBare::new_collaborative_test(q, "broadcast_cursor_advances_without_rmw");
     assert!(!collab.exclusive_cursor);
+}
+
+#[test]
+fn group_lock_reclaims_dead_pid_and_atomic_labels_survive_concurrent_reads() {
+    let q = Queue::<u64>::new(16, QueueType::SPMC);
+    let header: &QueueHeader = &unsafe { &*q.inner }.header;
+
+    // Simulate a dead process holding `group_lock`: lock must be reclaimed.
+    header.group_lock.store(999_999_999, Ordering::Relaxed);
+    let cursor = header.find_or_insert_group_at("reclaimed.group", false, |_| 7).0;
+    assert_eq!(unsafe { &*cursor }.load(Ordering::Relaxed), 7);
+    assert_eq!(header.group_lock.load(Ordering::Relaxed), 0);
+
+    // Simulate a restarted process inheriting the dead holder's PID: lock must
+    // be reclaimed because no local thread holds `LOCAL_GROUP_LOCK`.
+    header.group_lock.store(std::process::id().max(1), Ordering::Relaxed);
+    let same_pid = header.find_or_insert_group_at("same_pid.group", false, |_| 11).0;
+    assert_eq!(unsafe { &*same_pid }.load(Ordering::Relaxed), 11);
+    assert_eq!(header.group_lock.load(Ordering::Relaxed), 0);
+
+    // Concurrent dead-slot reclamation alongside lock-free `active_groups` and
+    // `max_writable_msgs_without_speeding_past` readers must never race.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for round in 0..200 {
+                let label = format!("ghost[999999999].slot{round}.broadcast");
+                let _ = header.find_or_insert_group_at(&label, false, |_| round);
+            }
+        });
+        for _ in 0..200 {
+            let _ = header.active_groups();
+            let _ = header.max_writable_msgs_without_speeding_past();
+        }
+    });
+}
+
+#[test]
+fn create_or_open_shared_replaces_mismatched_queue_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qtype_mismatch");
+
+    let spmc = Queue::<u64>::create_or_open_shared(&path, 8, QueueType::SPMC);
+    assert_eq!(spmc.header.queue_type, QueueType::SPMC);
+
+    // Opening the same path as MPMC must not silently return the SPMC segment;
+    // since no other process maps it, it replaces the segment with MPMC.
+    let mpmc = Queue::<u64>::create_or_open_shared(&path, 8, QueueType::MPMC);
+    assert_eq!(mpmc.header.queue_type, QueueType::MPMC);
+    let _ = crate::cleanup::cleanup_flink(&path);
+}
+
+#[test]
+fn init_header_initializes_all_fields_and_guards_cursor_mode_mixing() {
+    let q = Queue::<u64>::new(8, QueueType::SPMC);
+    let mut slot = std::mem::MaybeUninit::<ConsumerBare<u64>>::uninit();
+    unsafe { ConsumerBare::init_header(slot.as_mut_ptr(), q, "init_header_test") };
+    let mut consumer = unsafe { slot.assume_init() };
+    assert_eq!(consumer.is_running, 1);
+    #[allow(clippy::used_underscore_binding)]
+    {
+        assert_eq!(consumer._pad, [0; 4]);
+    }
+
+    let mut out = 0u64;
+    assert_eq!(consumer.try_consume_collaborative_lazy(&mut out), Err(ReadError::Empty));
+    let mixed_broadcast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = consumer.try_consume(&mut out);
+    }));
+    assert!(mixed_broadcast.is_err());
+
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let mut custom = ConsumerBare::new(q, "custom");
+    unsafe { custom.set_collaborative_cursor(&raw const cursor) };
+    let mixed_custom = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = custom.try_consume(&mut out);
+    }));
+    assert!(mixed_custom.is_err());
 }

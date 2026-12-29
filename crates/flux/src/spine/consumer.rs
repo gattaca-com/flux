@@ -67,10 +67,8 @@ impl ProducerTimerConfig {
 
     fn producer_name(&self, slot: usize) -> String {
         self.tile_info
-            .tiles
-            .get(slot)
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| format!("producer-{slot}"), ToString::to_string)
+            .tile_name(slot)
+            .map_or_else(|| format!("producer-{slot}"), |name| name.as_str().to_owned())
     }
 }
 

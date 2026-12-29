@@ -1,11 +1,17 @@
 pub mod metrics;
 mod stack;
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-use std::{os::fd::RawFd, time::Instant};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering, fence};
+use std::{
+    os::fd::RawFd,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::{Duration as StdDuration, Instant},
+};
 
 use flux_timing::Duration;
-use flux_utils::{ShortTypename, ThreadNiceness, get_tid, short_typename, thread_boot};
+use flux_utils::{
+    SHORT_TYPENAME_CAP, ShortTypename, ThreadNiceness, get_tid, short_typename, thread_boot,
+};
 use tracing::{Level, info, span};
 
 pub use crate::tile::stack::{TileStack, attach_stack, stack_runner};
@@ -240,25 +246,202 @@ fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_f
     info!("Tile teardown complete");
 }
 
-#[derive(Clone, Copy, Debug)]
+const MAX_TILES: usize = 255;
+
 #[repr(C)]
+struct AtomicTileName {
+    /// Even = stable (`0` = empty or published); odd = write in progress.
+    seq: AtomicU32,
+    len: AtomicU32,
+    bytes: [AtomicU8; SHORT_TYPENAME_CAP],
+}
+
+impl std::fmt::Debug for AtomicTileName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.read() {
+            Some(name) => f.debug_tuple("AtomicTileName").field(&name.as_str()).finish(),
+            None => f.write_str("AtomicTileName(<empty>)"),
+        }
+    }
+}
+
+impl AtomicTileName {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            len: AtomicU32::new(0),
+            bytes: [const { AtomicU8::new(0) }; SHORT_TYPENAME_CAP],
+        }
+    }
+
+    fn read(&self) -> Option<TileName> {
+        for _ in 0..64 {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let len = self.len.load(Ordering::Relaxed) as usize;
+            if len == 0 {
+                fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Relaxed) == s1 {
+                    return None;
+                }
+                continue;
+            }
+            if len > SHORT_TYPENAME_CAP {
+                return None;
+            }
+            let mut buf = [0u8; SHORT_TYPENAME_CAP];
+            for (dst, src) in buf[..len].iter_mut().zip(self.bytes[..len].iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return std::str::from_utf8(&buf[..len]).ok().map(TileName::from_str_truncate);
+            }
+        }
+        None
+    }
+
+    fn is_in_progress(&self) -> bool {
+        self.seq.load(Ordering::Acquire) & 1 != 0
+    }
+
+    fn write(&self, name: TileName) {
+        let odd = self.seq.load(Ordering::Relaxed) | 1;
+        self.seq.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
+        let src = name.as_str().as_bytes();
+        self.len.store(src.len() as u32, Ordering::Relaxed);
+        for (dst, &b) in self.bytes.iter().zip(src.iter()) {
+            dst.store(b, Ordering::Relaxed);
+        }
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_t <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    if rc == 0 {
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let state = stat
+                .rfind(')')
+                .and_then(|idx| stat[idx + 1..].trim_start().as_bytes().first().copied());
+            if matches!(state, Some(b'Z' | b'X' | b'x')) {
+                return false;
+            }
+        }
+        return true;
+    }
+    !matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH))
+}
+
+static LOCAL_TILE_INFO_LOCK: Mutex<()> = Mutex::new(());
+
+struct TileInfoLockGuard<'a> {
+    info: &'a TileInfo,
+    holder: u32,
+    _local: MutexGuard<'static, ()>,
+}
+
+impl Drop for TileInfoLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ =
+            self.info.lock.compare_exchange(self.holder, 0, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+#[repr(C, align(64))]
 pub struct TileInfo {
-    pub tiles: [TileName; 255],
+    lock: AtomicU32,
+    tiles: [AtomicTileName; MAX_TILES],
 }
 
 impl TileInfo {
-    pub fn register_tile(&mut self, name: TileName) -> u16 {
+    fn lock(&self) -> TileInfoLockGuard<'_> {
+        const DEAD_CHECK_INTERVAL: StdDuration = StdDuration::from_millis(10);
+        const STALE_LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(2);
+
+        let local = LOCAL_TILE_INFO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let me = std::process::id().max(1);
+        if self.lock.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return TileInfoLockGuard { info: self, holder: me, _local: local };
+        }
+
+        let mut observed_holder = 0u32;
+        let mut observed_since = Instant::now();
+        let mut next_check = observed_since + DEAD_CHECK_INTERVAL;
+        let mut spins = 0u32;
+        loop {
+            match self.lock.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return TileInfoLockGuard { info: self, holder: me, _local: local },
+                Err(0) => std::hint::spin_loop(),
+                Err(holder) if holder == me => {
+                    let _ =
+                        self.lock.compare_exchange(holder, 0, Ordering::AcqRel, Ordering::Relaxed);
+                    observed_holder = 0;
+                }
+                Err(holder) => {
+                    if holder == observed_holder {
+                        spins = spins.wrapping_add(1);
+                        if spins.trailing_zeros() >= 6 {
+                            std::thread::yield_now();
+                            let now = Instant::now();
+                            if now >= next_check {
+                                let timed_out =
+                                    now.duration_since(observed_since) >= STALE_LOCK_TIMEOUT;
+                                if timed_out || !is_pid_alive(holder) {
+                                    let _ = self.lock.compare_exchange(
+                                        holder,
+                                        0,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    );
+                                    observed_holder = 0;
+                                } else {
+                                    next_check = now + DEAD_CHECK_INTERVAL;
+                                }
+                            }
+                        } else {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        observed_holder = holder;
+                        observed_since = Instant::now();
+                        next_check = observed_since + DEAD_CHECK_INTERVAL;
+                        spins = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn tile_name(&self, slot: usize) -> Option<TileName> {
+        self.tiles.get(slot)?.read()
+    }
+
+    pub fn register_tile(&self, name: TileName) -> u16 {
         assert!(!name.is_empty(), "tile name must not be empty");
-        let mut i = 0;
-        while i < 255 {
-            let slot = &mut self.tiles[i];
-            if *slot == name {
-                return i as u16;
-            } else if slot.is_empty() {
-                *slot = name;
+        let _guard = self.lock();
+        for (i, slot) in self.tiles.iter().enumerate() {
+            if !slot.is_in_progress() && slot.read() == Some(name) {
                 return i as u16;
             }
-            i += 1;
+        }
+        for (i, slot) in self.tiles.iter().enumerate() {
+            if slot.is_in_progress() || slot.read().is_none() {
+                slot.write(name);
+                return i as u16;
+            }
         }
         unreachable!("had more than 255 tiles!")
     }
@@ -266,6 +449,6 @@ impl TileInfo {
 
 impl Default for TileInfo {
     fn default() -> Self {
-        Self { tiles: [TileName::new(); 255] }
+        Self { lock: AtomicU32::new(0), tiles: [const { AtomicTileName::new() }; MAX_TILES] }
     }
 }
