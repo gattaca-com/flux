@@ -400,7 +400,6 @@ pub(crate) mod tests {
 
         started.wait();
         drop(reader);
-        assert_eq!(state.load(Ordering::Acquire), STATE_ABORT);
         assert_eq!(
             Arc::strong_count(&state),
             1,

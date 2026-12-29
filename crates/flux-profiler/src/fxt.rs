@@ -136,17 +136,6 @@ const MAX_STRING_BYTES: usize = 32_000;
 const MAX_INTERNED_STRINGS: usize = 0x7ffe;
 const OVERFLOW_STRING_INDEX: u16 = 0x7fff;
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 struct Fxt<W: io::Write> {
     out: W,
     buf: Vec<u8>,
@@ -191,7 +180,7 @@ impl<W: io::Write> Fxt<W> {
     /// Index of `s` in the string table, emitting its record on first use so it
     /// precedes any reference. Indices are 1-based (0 means the empty string).
     fn intern(&mut self, s: &str) -> u16 {
-        let s = truncate_utf8(s, MAX_STRING_BYTES);
+        let s = &s[..s.floor_char_boundary(MAX_STRING_BYTES)];
         if let Some(&i) = self.strings.get(s) {
             return i;
         }
@@ -569,15 +558,6 @@ mod tests {
 
     #[test]
     fn fxt_handles_over_255_threads_overlong_names_and_string_table_cap() {
-        use crate::{
-            drainer::{FlamegraphMeta, Loss, ThreadEvents},
-            mark::Mark,
-            perf::Schema,
-            socket_clock::SocketClocks,
-        };
-
-        let clocks = SocketClocks::calibrate();
-
         let mut names = FxHashMap::default();
         names.insert(1, "span".to_owned());
         let marks = [Mark::from_parts(1, 100, true), Mark::from_parts(1, 200, false)];
@@ -593,7 +573,7 @@ mod tests {
             last_written_ns: 0,
         });
         let meta = FlamegraphMeta { names, schema: Schema::empty() };
-        let buf = trace(threads, &meta, &clocks);
+        let buf = trace(threads, &meta, &SocketClocks::identity());
         assert_eq!(framed_len(&buf), buf.len());
         let thread_indices: Vec<u64> = records(&buf)
             .filter(|&(h, _)| h & 0xf == 3)
@@ -608,29 +588,15 @@ mod tests {
         let mut long_name = "a".repeat(super::MAX_STRING_BYTES - 1);
         long_name.push('é');
         long_name.push_str("tail");
-        let mut long_names = FxHashMap::default();
-        long_names.insert(1, long_name);
-        let meta_long = FlamegraphMeta { names: long_names, schema: Schema::empty() };
-        let buf_long = trace(
-            std::iter::once(ThreadEvents {
-                name: "w",
-                tid: 1,
-                id: 1,
-                marks: &marks,
-                perf: &[],
-                alloc: &[],
-                loss: Loss::default(),
-                last_written_ns: 0,
-            }),
-            &meta_long,
-            &clocks,
+        let mut fxt = super::Fxt::new(Vec::<u8>::new());
+        fxt.intern(&long_name);
+        assert_eq!(framed_len(&fxt.buf), fxt.buf.len());
+        let (header, off) = records(&fxt.buf).next().unwrap();
+        let len = ((header >> 32) & 0x7fff) as usize;
+        assert_eq!(
+            &fxt.buf[off + 8..off + 8 + len],
+            &long_name.as_bytes()[..super::MAX_STRING_BYTES - 1]
         );
-        assert_eq!(framed_len(&buf_long), buf_long.len());
-        for (h, off) in records(&buf_long).filter(|&(h, _)| h & 0xf == 2) {
-            let len = ((h >> 32) & 0x7fff) as usize;
-            assert!(len <= super::MAX_STRING_BYTES);
-            assert!(std::str::from_utf8(&buf_long[off + 8..off + 8 + len]).is_ok());
-        }
 
         let mut fxt = super::Fxt::new(Vec::<u8>::new());
         for i in 0..(super::MAX_INTERNED_STRINGS + 5) {

@@ -120,7 +120,6 @@ fn main() -> ExitCode {
     let mut dumps = 0u32;
     let mut iterations = 0u32;
     let mut any_loss = false;
-    let mut mem_limit_hit = false;
     loop {
         let mut stopping = STOP.load(Ordering::Acquire);
         let more = reader.poll();
@@ -132,7 +131,6 @@ fn main() -> ExitCode {
         }
         if reader.events().retained_bytes() as u64 >= args.max_mem.as_u64() {
             eprintln!("reached --max-mem limit ({})", args.max_mem);
-            mem_limit_hit = true;
             stopping = true;
         }
         if stopping {
@@ -163,9 +161,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if !mem_limit_hit {
-        drain_remaining(&mut reader, args.max_mem.as_u64());
-    }
+    drain_remaining(&mut reader, args.max_mem.as_u64());
 
     // Everything the interval dumps left behind — the in-flight frames, or the
     // whole capture when no interval was asked for.
