@@ -86,7 +86,81 @@ const ONE: u128 = 1 << FRACTION_BITS;
 
 #[inline]
 fn nanos_per_tick() -> u64 {
-    *NANOS_PER_TICK.get_or_init(|| global_clock_not_mocked().delta_as_nanos(0, ONE as u64))
+    *NANOS_PER_TICK.get_or_init(|| {
+        let clock = global_clock_not_mocked();
+        let rate = clock.delta_as_nanos(0, ONE as u64);
+        #[cfg(target_os = "linux")]
+        let rate = undo_slew(rate, || unslewed_rate(clock));
+        rate
+    })
+}
+
+/// NTP corrects the clock's frequency by at most 500 ppm. A larger gap between
+/// the slewed and the raw clock means a step is being slewed out right now.
+#[cfg(target_os = "linux")]
+const MAX_STEADY_PPM: u64 = 500;
+
+/// quanta measures the tick rate once, against `CLOCK_MONOTONIC`. Just after
+/// boot the time daemon may be slewing that clock (chrony: by up to 8.3%), and
+/// the process would keep the wrong rate for life. In that case use the rate
+/// against `CLOCK_MONOTONIC_RAW`, which is never slewed. Otherwise keep
+/// quanta's: it includes the NTP frequency correction the raw clock lacks.
+#[cfg(target_os = "linux")]
+fn undo_slew(rate: u64, unslewed: impl FnOnce() -> Option<u64>) -> u64 {
+    // Without a usable TSC quanta's ticks are already nanoseconds.
+    if u128::from(rate) == ONE {
+        return rate;
+    }
+    match unslewed() {
+        Some(raw)
+            if u128::from(rate.abs_diff(raw)) * 1_000_000 >
+                u128::from(raw) * u128::from(MAX_STEADY_PPM) =>
+        {
+            tracing::warn!(
+                slewed = rate,
+                unslewed = raw,
+                "system clock is being slewed, calibrating against the raw clock"
+            );
+            raw
+        }
+        _ => rate,
+    }
+}
+
+/// Nanoseconds per tick, times `ONE`, over 10 ms of `CLOCK_MONOTONIC_RAW`.
+/// Runs once per process, right after quanta's own calibration (up to 200 ms).
+#[cfg(target_os = "linux")]
+fn unslewed_rate(clock: &Clock) -> Option<u64> {
+    const WINDOW_NS: u64 = 10_000_000;
+
+    // Of a few tries keep the one that was interrupted least.
+    let sample = || {
+        (0..16)
+            .filter_map(|_| {
+                let before = clock.raw();
+                let nanos = monotonic_raw_nanos()?;
+                let took = clock.raw().saturating_sub(before);
+                Some((took, before + took / 2, nanos))
+            })
+            .min()
+    };
+    let (_, start_ticks, start_nanos) = sample()?;
+    while monotonic_raw_nanos()? < start_nanos + WINDOW_NS {
+        std::hint::spin_loop();
+    }
+    let (_, end_ticks, end_nanos) = sample()?;
+
+    let ticks = u128::from(end_ticks.checked_sub(start_ticks)?);
+    let nanos = u128::from(end_nanos.checked_sub(start_nanos)?);
+    u64::try_from((nanos * ONE).checked_div(ticks)?).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_raw_nanos() -> Option<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid timespec for the call to write to.
+    let ok = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &raw mut ts) } == 0;
+    ok.then(|| ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
 }
 
 /// Rates are stored times `ONE`, so `nanos_per_tick()` holds `0.233 * ONE`.

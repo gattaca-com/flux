@@ -1,7 +1,7 @@
 use std::{fmt::Display, path::Path};
 
 use flux_communication::shmem_dir_queues_string_with_base;
-use flux_timing::{IngestionTime, Instant, Nanos, global_clock_not_mocked};
+use flux_timing::{Duration, IngestionTime, Instant, Nanos};
 use type_hash_derive::TypeHash;
 
 use crate::communication::queue::{Producer, Queue, QueueType};
@@ -108,7 +108,7 @@ impl TileMetrics {
             let ticks = Instant::now().0.saturating_sub(self.latest_begin.0);
             // Convert TSC ticks → nanoseconds so busy_ticks is in the same
             // unit as total_ticks() (which is derived from Nanos).
-            let nanos = global_clock_not_mocked().delta_as_nanos(0, ticks);
+            let nanos = Duration(ticks).as_nanos() as u64;
 
             self.sample.busy_ticks += nanos;
             self.sample.busy_sum += nanos;
