@@ -23,9 +23,6 @@
 //! interval indefinitely, reporting [`SseEvent::Status`] each time; a caller
 //! that sees the same status repeatedly, such as a mistyped path or a node
 //! behind auth, should [`Sse::close`] rather than let it redial forever.
-//!
-//! A byte-order mark split across the first two chunks is not stripped, which
-//! needs a server that flushes fewer than three bytes to begin with.
 
 use std::{fmt::Write as _, net::SocketAddr};
 
@@ -41,6 +38,7 @@ const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 /// A dropped stream loses events, so redial well inside one slot.
 const DEFAULT_RECONNECT_INTERVAL_MS: u64 = 250;
 const DEFAULT_MAX_EVENT_BYTES: usize = 1024 * 1024;
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// What the caller sees from the stream.
 #[derive(Debug, PartialEq, Eq)]
@@ -208,8 +206,9 @@ struct Parser {
     has_data: bool,
     /// Whether a `\r` ended the previous chunk, so a leading `\n` is its pair.
     pending_lf: bool,
-    /// Whether the leading byte-order mark has been considered.
-    started: bool,
+    /// Progress through an optional leading UTF-8 BOM: `0..=2` bytes matched
+    /// so far, or `3` once leading BOM handling is complete.
+    bom_matched: u8,
     /// Bound on an event's joined data.
     max_event_bytes: usize,
 }
@@ -221,7 +220,7 @@ impl Parser {
         self.data.clear();
         self.has_data = false;
         self.pending_lf = false;
-        self.started = false;
+        self.bom_matched = 0;
     }
     /// Feeds one body chunk, dispatching every event it completes. Returns
     /// false once an event outgrows `max_event_bytes`, after which the parser
@@ -231,10 +230,18 @@ impl Parser {
         F: for<'a> FnMut(SseEvent<'a>),
     {
         let mut chunk = chunk;
-        if !self.started {
-            self.started = true;
-            if let Some(rest) = chunk.strip_prefix("\u{feff}".as_bytes()) {
-                chunk = rest;
+        while self.bom_matched < 3 {
+            let Some(&first) = chunk.first() else {
+                return true;
+            };
+            if first == UTF8_BOM[self.bom_matched as usize] {
+                self.bom_matched += 1;
+                chunk = &chunk[1..];
+            } else {
+                // Buffered prefix bytes (0xEF, 0xBB) are neither CR nor LF and
+                // belong to the first line.
+                self.line.extend_from_slice(&UTF8_BOM[..usize::from(self.bom_matched)]);
+                self.bom_matched = 3;
             }
         }
         for &byte in chunk {
@@ -346,5 +353,78 @@ fn percent_encode(out: &mut String, value: &str) {
         } else {
             write!(out, "%{byte:02X}").unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_chunks(chunks: &[&[u8]]) -> Vec<(String, Vec<u8>)> {
+        let mut parser = Parser { max_event_bytes: DEFAULT_MAX_EVENT_BYTES, ..Parser::default() };
+        let mut events = Vec::new();
+        for chunk in chunks {
+            assert!(parser.push(chunk, &mut |event| {
+                if let SseEvent::Message { kind, data } = event {
+                    events.push((kind.to_owned(), data.to_vec()));
+                }
+            }));
+        }
+        events
+    }
+
+    #[test]
+    fn strips_utf8_bom_across_chunk_splits() {
+        let want = vec![("message".to_owned(), b"hello".to_vec())];
+        assert_eq!(parse_chunks(&[b"\xef\xbb\xbfdata: hello\n\n"]), want);
+        assert_eq!(parse_chunks(&[b"\xef", b"\xbb\xbfdata: hello\n\n"]), want);
+        assert_eq!(parse_chunks(&[b"\xef\xbb", b"\xbfdata: hello\n\n"]), want);
+        assert_eq!(parse_chunks(&[b"\xef", b"\xbb", b"\xbf", b"data: hello\n\n"]), want);
+        assert_eq!(parse_chunks(&[b"", b"\xef", b"", b"\xbb\xbf", b"data: hello\n\n"]), want);
+    }
+
+    #[test]
+    fn preserves_non_bom_leading_bytes_and_second_bom() {
+        // Partial BOM followed by a newline ends the first line and keeps the next
+        // event intact.
+        assert_eq!(parse_chunks(&[b"\xef", b"\ndata: after-ef\n\n"]), vec![(
+            "message".to_owned(),
+            b"after-ef".to_vec()
+        )]);
+        assert_eq!(parse_chunks(&[b"\xef\xbb", b"\r\ndata: after-efbb\n\n"]), vec![(
+            "message".to_owned(),
+            b"after-efbb".to_vec()
+        )]);
+        // Partial BOM followed by a `data:` line keeps the leading bytes in the
+        // field name, so the prefixed line is ignored instead of matching `data`.
+        assert_eq!(parse_chunks(&[b"\xef", b"data: dropped\n\ndata: kept\n\n"]), vec![(
+            "message".to_owned(),
+            b"kept".to_vec()
+        )]);
+        assert_eq!(parse_chunks(&[b"\xef\xbb", b"data: dropped\n\ndata: kept\n\n"]), vec![(
+            "message".to_owned(),
+            b"kept".to_vec()
+        )]);
+        // Only one leading BOM is stripped; a second BOM stays part of the field name.
+        assert_eq!(
+            parse_chunks(&[b"\xef\xbb\xbf\xef\xbb\xbfdata: dropped\n\ndata: kept\n\n"]),
+            vec![("message".to_owned(), b"kept".to_vec())]
+        );
+    }
+
+    #[test]
+    fn reset_strips_split_bom_on_subsequent_stream() {
+        let mut parser = Parser { max_event_bytes: DEFAULT_MAX_EVENT_BYTES, ..Parser::default() };
+        let mut events = Vec::new();
+        assert!(parser.push(b"\xef", &mut |_| {}));
+        parser.reset();
+        for chunk in [b"\xef\xbb".as_slice(), b"\xbfdata: second\n\n".as_slice()] {
+            assert!(parser.push(chunk, &mut |event| {
+                if let SseEvent::Message { kind, data } = event {
+                    events.push((kind.to_owned(), data.to_vec()));
+                }
+            }));
+        }
+        assert_eq!(events, vec![("message".to_owned(), b"second".to_vec())]);
     }
 }
