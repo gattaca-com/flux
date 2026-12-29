@@ -268,7 +268,8 @@ pub struct TcpGroupConfig {
     /// Read each framed payload directly into an 8-byte-aligned buffer. This
     /// uses separate header/payload reads instead of buffered read-ahead.
     pub aligned_payloads: bool,
-    /// Per-connection latency and allocation telemetry.
+    /// Latency and allocation telemetry, per outbound connection and for all
+    /// accepted connections together.
     pub telemetry: NetworkTelemetry,
     /// Whether an outbound endpoint keeps queued frames across a lost
     /// connection. Defaults to [`ReplayPolicy::Replay`]; set

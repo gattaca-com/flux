@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     io::{self, IoSlice, Read, Write},
     net::{IpAddr, Shutdown, SocketAddr},
     os::fd::{AsRawFd, FromRawFd},
@@ -254,20 +255,17 @@ struct NetworkTimers {
 }
 
 impl NetworkTimers {
-    fn new(
-        telemetry: NetworkTelemetry,
-        group_name: &str,
-        token: Token,
-        peer_addr: SocketAddr,
-        framing: Framing,
-    ) -> Option<Self> {
-        let NetworkTelemetry::Enabled { app_name } = telemetry else { return None };
-        let label = format!("{group_name}-{}-{peer_addr}", token.0);
+    fn new(config: &TcpGroupConfig, label: fmt::Arguments) -> Option<Self> {
+        let NetworkTelemetry::Enabled { app_name } = config.telemetry else { return None };
         Some(Self {
-            latency: (framing == Framing::LengthPrefixed)
+            latency: (config.framing == Framing::LengthPrefixed)
                 .then(|| Timer::new(app_name, format!("tcp_latency_{label}"))),
             alloc: Timer::new(app_name, format!("tcp_alloc_{label}")),
         })
+    }
+
+    fn outbound(config: &TcpGroupConfig, token: Token, peer_addr: SocketAddr) -> Option<Self> {
+        Self::new(config, format_args!("{}-{}-{peer_addr}", config.name, token.0))
     }
 }
 
@@ -283,6 +281,9 @@ pub(crate) struct TcpManager {
     reconnector: Repeater,
     listeners: Vec<Listener>,
     connections: Vec<Connection>,
+    /// Shared by every accepted connection: a timer's queues outlive it, so
+    /// one per connection would leak them.
+    accepted_timers: Option<NetworkTimers>,
     by_token: FxHashMap<Token, usize>,
     pending_disconnects: Vec<PendingDisconnect>,
     send_buffer: Vec<u8>,
@@ -361,6 +362,7 @@ impl TcpManager {
             reconnector,
             listeners: Vec::with_capacity(INITIAL_LISTENER_CAPACITY),
             connections: Vec::with_capacity(INITIAL_CONNECTION_CAPACITY),
+            accepted_timers: None,
             by_token: FxHashMap::with_capacity_and_hasher(
                 INITIAL_CONNECTION_CAPACITY,
                 FxBuildHasher,
@@ -521,15 +523,18 @@ impl TcpManager {
         Some(self.swap_remove_connection(index))
     }
 
-    /// Takes in a connection another group released.
+    fn accepted_timers(&mut self) -> Option<NetworkTimers> {
+        if self.accepted_timers.is_none() {
+            self.accepted_timers =
+                NetworkTimers::new(&self.config, format_args!("{}-accepted", self.config.name));
+        }
+        self.accepted_timers
+    }
+
+    /// Takes in an accepted connection another group released.
     pub(crate) fn adopt(&mut self, mut connection: Connection) {
-        connection.timers = NetworkTimers::new(
-            self.config.telemetry,
-            self.config.name,
-            connection.token,
-            connection.peer_addr,
-            self.config.framing,
-        );
+        debug_assert!(matches!(connection.kind, ConnectionKind::Accepted));
+        connection.timers = self.accepted_timers();
         self.push_connection(connection);
     }
 
@@ -573,6 +578,7 @@ impl TcpManager {
             #[cfg(feature = "tls")]
             tls: None,
         });
+        self.accepted_timers();
         Ok(token)
     }
 
@@ -660,8 +666,7 @@ impl TcpManager {
         let group = self.group;
         let token = tokens.allocate(group);
         let config = &self.config;
-        let timers =
-            NetworkTimers::new(config.telemetry, config.name, token, peer_addr, config.framing);
+        let timers = NetworkTimers::outbound(config, token, peer_addr);
         let index = self.push_connection(Connection {
             token,
             peer_addr,
@@ -948,7 +953,8 @@ impl TcpManager {
             };
             #[cfg(not(feature = "tls"))]
             let tls = None;
-            let (token, stream, timers, group_name) = {
+            let mut timers = self.accepted_timers();
+            let (token, stream, group_name) = {
                 let config = &self.config;
                 // Any peer can connect, so running out refuses one instead of
                 // panicking.
@@ -964,13 +970,6 @@ impl TcpManager {
                     continue;
                 }
 
-                let mut timers = NetworkTimers::new(
-                    config.telemetry,
-                    config.name,
-                    token,
-                    peer_addr,
-                    config.framing,
-                );
                 let is_tls = tls.is_some();
                 let mut stream =
                     FramedStream::new(socket, token, peer_addr, config, dcache.is_some(), is_tls);
@@ -988,7 +987,7 @@ impl TcpManager {
                         continue;
                     }
                 }
-                (token, stream, timers, config.name)
+                (token, stream, config.name)
             };
 
             self.push_connection(Connection {
