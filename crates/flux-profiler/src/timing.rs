@@ -1,45 +1,224 @@
-//! The drop guard behind `#[timed]`. Until [`QUEUE_DIR`] is locked (the
-//! default) it allocates nothing — one atomic load per call, so tests running
-//! `#[timed]` prod code touch no shmem. Locked, the guard records a frame
-//! open/close into the cross-process per-thread profiler rings; hardware
-//! counters (with the `perf` feature) ride alongside each mark there.
+//! Scoped timer guards for manual instrumentation and `#[timed]`.
+//!
+//! Until [`QUEUE_DIR`](crate::queue_dir::QUEUE_DIR) is locked (via
+//! [`enable_profiler`](crate::enable_profiler)), guards allocate nothing — one
+//! atomic load per call, so unprofiled code touches no shmem. Locked, each
+//! guard records frame open/close marks into the per-thread profiler rings,
+//! with hardware counters (`perf`) and allocation deltas (`alloc-profile`)
+//! riding alongside when enabled.
+//!
+//! Under `disable-profiling`, [`TimerGuard`] and [`LazyGuard`] become
+//! zero-sized types with no `Drop`, and [`guard_if!`](crate::guard_if) skips
+//! evaluating its condition.
+//!
+//! Guards are `!Send` and `!Sync` so each open/close pair stays on the thread
+//! that opened it. Prefer closing guards in LIFO order of opening; if guards
+//! overlap (for example via [`TimerGuard::finish`] or a [`LazyGuard`] entered
+//! after an inner guard), the drainer splits and reopens the still-open spans
+//! to keep the FXT track well-nested. Every span name must be a compile-time
+//! string literal (in `.rodata`) so the cross-process reader can resolve it
+//! from the binary.
 
+use std::marker::PhantomData;
+
+#[cfg(not(feature = "disable-profiling"))]
 use super::{
     mark::Mark,
     producer::{self, Producers},
 };
 
-/// Drop-based timer scope used by the `#[timed]` macro expansion. Records a
-/// frame open on construction and a close on every exit path — normal return,
-/// `?`, early `return`, panic-unwind.
-#[doc(hidden)]
+/// Drop-based timer scope used by `#[timed]` and [`guard`]. Records a frame
+/// open on construction and a close on every exit path — normal return, `?`,
+/// early `return`, or panic unwind.
+///
+/// Zero-sized with no `Drop` under `disable-profiling`; `!Send` and `!Sync` in
+/// all builds.
+#[must_use = "guard closes the span when dropped; bind it to a variable"]
 pub struct TimerGuard {
-    open: Option<(&'static Producers, &'static str)>,
+    #[cfg(not(feature = "disable-profiling"))]
+    open: Option<(&'static Producers, u64)>,
+    // Producers come from thread-local storage backed by an SPMC ring, so
+    // dropping a guard on another thread would race or UAF after thread exit.
+    _not_send: PhantomData<*const ()>,
 }
 
 impl TimerGuard {
+    /// Opens a span named `name` that closes when the guard is dropped.
+    ///
+    /// `name` must be a compile-time string literal (in `.rodata`).
     #[inline]
     pub fn new(name: &'static str) -> Self {
-        let open = producer::thread_producers().map(|producers| {
-            producers.push(Mark::open(name));
-            (producers, name)
-        });
-        Self { open }
+        #[cfg(feature = "disable-profiling")]
+        let _ = name;
+        Self {
+            #[cfg(not(feature = "disable-profiling"))]
+            open: producer::thread_producers().map(|producers| {
+                let mark = Mark::open(name);
+                producers.push(mark);
+                (producers, mark.id)
+            }),
+            _not_send: PhantomData,
+        }
     }
+
+    #[doc(hidden)]
+    #[cfg(not(feature = "disable-profiling"))]
+    #[inline]
+    pub fn __new_if(cond: bool, name: &'static str) -> Self {
+        if cond { Self::new(name) } else { Self { open: None, _not_send: PhantomData } }
+    }
+
+    /// Ends the span early without introducing a nested block or triggering
+    /// `clippy::drop_non_drop` under `disable-profiling`.
+    #[allow(clippy::unused_self)]
+    #[inline]
+    pub fn finish(self) {}
 }
 
+#[cfg(not(feature = "disable-profiling"))]
 impl Drop for TimerGuard {
     #[inline]
     fn drop(&mut self) {
-        if let Some((producers, name)) = self.open {
-            producers.push(Mark::close(name));
+        if let Some((producers, id)) = self.open {
+            producers.push(Mark::close_id(id));
         }
     }
 }
 
+/// Opens a [`TimerGuard`] named `name` for the enclosing scope.
+///
+/// Shorthand for [`TimerGuard::new`]. Zero-cost under `disable-profiling`.
+/// `name` must be a compile-time string literal (in `.rodata`).
+#[inline]
+pub fn guard(name: &'static str) -> TimerGuard {
+    TimerGuard::new(name)
+}
+
+/// Drop guard that opens a profiler span on the first [`enter`](Self::enter)
+/// call and closes it on drop, so poll or drain loops emit nothing when idle.
+///
+/// Subsequent `enter` calls are no-ops. Zero-sized with no `Drop` under
+/// `disable-profiling`; `!Send` and `!Sync` in all builds.
+#[must_use = "guard closes the span when dropped; bind it to a variable"]
+#[derive(Default)]
+pub struct LazyGuard {
+    #[cfg(not(feature = "disable-profiling"))]
+    guard: Option<TimerGuard>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl LazyGuard {
+    /// Creates an idle guard that emits no marks until [`enter`](Self::enter)
+    /// is called.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(not(feature = "disable-profiling"))]
+            guard: None,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Opens the span named `name` on the first call; subsequent calls are
+    /// no-ops.
+    ///
+    /// `name` must be a compile-time string literal (in `.rodata`).
+    #[allow(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
+    #[inline]
+    pub fn enter(&mut self, name: &'static str) {
+        #[cfg(not(feature = "disable-profiling"))]
+        if self.guard.is_none() {
+            self.enter_cold(name);
+        }
+        #[cfg(feature = "disable-profiling")]
+        let _ = name;
+    }
+
+    #[cfg(not(feature = "disable-profiling"))]
+    #[cold]
+    #[inline(never)]
+    fn enter_cold(&mut self, name: &'static str) {
+        self.guard = Some(TimerGuard::new(name));
+    }
+
+    /// Ends the span early (if entered) without introducing a nested block or
+    /// triggering `clippy::drop_non_drop` under `disable-profiling`.
+    #[allow(clippy::unused_self)]
+    #[inline]
+    pub fn finish(self) {}
+}
+
+/// Attempts `try_fast`; if it returns `Some(val)`, returns `val` without
+/// emitting a profiler span. Otherwise opens a [`TimerGuard`] named `name`
+/// around `slow`.
+///
+/// Intended for contended lock acquisitions, cache misses, or blocking
+/// fallbacks where the fast path should emit no marks:
+///
+/// ```ignore
+/// // e.g. with a parking_lot RwLock (use `.ok()` / `.unwrap()` for std::sync::RwLock):
+/// let guard = flux_profiler::try_or_time(
+///     "cache::read_contended",
+///     || lock.try_read(),
+///     || lock.read(),
+/// );
+/// ```
+///
+/// `try_fast` always runs so program behavior is identical with and without
+/// `disable-profiling`; only the [`TimerGuard`] around `slow` compiles out.
+/// `name` must be a compile-time string literal (in `.rodata`).
+#[inline]
+pub fn try_or_time<T>(
+    name: &'static str,
+    try_fast: impl FnOnce() -> Option<T>,
+    slow: impl FnOnce() -> T,
+) -> T {
+    try_fast().unwrap_or_else(|| run_slow(name, slow))
+}
+
+#[cold]
+fn run_slow<T>(name: &'static str, slow: impl FnOnce() -> T) -> T {
+    let _guard = TimerGuard::new(name);
+    slow()
+}
+
+/// Opens a [`TimerGuard`] only when `cond` holds.
+///
+/// Under `disable-profiling`, `cond` is typechecked as `bool` and `name` as
+/// `&'static str`, but neither expression is evaluated at runtime — `cond`
+/// must not carry required side effects.
+///
+/// `name` must be a compile-time string literal (in `.rodata`).
+#[cfg(not(feature = "disable-profiling"))]
+#[macro_export]
+macro_rules! guard_if {
+    ($cond:expr, $name:expr $(,)?) => {
+        $crate::TimerGuard::__new_if($cond, $name)
+    };
+}
+
+/// Opens a [`TimerGuard`] only when `cond` holds.
+///
+/// Under `disable-profiling`, `cond` is typechecked as `bool` and `name` as
+/// `&'static str`, but neither expression is evaluated at runtime — `cond`
+/// must not carry required side effects.
+///
+/// `name` must be a compile-time string literal (in `.rodata`).
+#[cfg(feature = "disable-profiling")]
+#[macro_export]
+macro_rules! guard_if {
+    ($cond:expr, $name:expr $(,)?) => {{
+        if false {
+            let _: ::core::primitive::bool = $cond;
+            let _: &'static ::core::primitive::str = $name;
+        }
+        $crate::TimerGuard::new("")
+    }};
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::{test_shmem::ShmemGuard, timed};
+    use crate::{guard_if, test_shmem::ShmemGuard, timed};
 
     #[timed]
     fn timed_default_name(x: u64) -> u64 {
@@ -58,5 +237,66 @@ mod tests {
         assert_eq!(timed_default_name(7), 14);
         assert_eq!(timed_custom_name(0), Err("zero"));
         assert_eq!(timed_custom_name(41), Ok(42));
+    }
+
+    #[cfg(not(feature = "disable-profiling"))]
+    #[test]
+    fn guard_helpers_record_expected_frames() {
+        use std::thread;
+
+        use crate::{InProcessReader, LazyGuard, guard, reader::tests::open_frames, try_or_time};
+
+        let _shmem = ShmemGuard::new();
+        let reader = InProcessReader::start();
+
+        thread::Builder::new()
+            .name("timing-helpers-test".to_owned())
+            .spawn(|| {
+                let g = guard("manual::finish");
+                g.finish();
+
+                let _yes = guard_if!(true, "cond::taken");
+                let _no = guard_if!(false, "cond::skipped");
+
+                let idle = LazyGuard::new();
+                idle.finish();
+
+                let mut lazy = LazyGuard::new();
+                lazy.enter("lazy::first");
+                lazy.enter("lazy::second");
+                lazy.finish();
+
+                let fast = try_or_time("slow::not_taken", || Some(10u32), || panic!("not called"));
+                assert_eq!(fast, 10);
+
+                let slow = try_or_time("slow::taken", || None, || 20u32);
+                assert_eq!(slow, 20);
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+
+        let events = reader.collect();
+        assert_eq!(open_frames(&events, "manual::finish"), 1);
+        assert_eq!(open_frames(&events, "cond::taken"), 1);
+        assert_eq!(open_frames(&events, "cond::skipped"), 0);
+        assert_eq!(open_frames(&events, "lazy::first"), 1);
+        assert_eq!(open_frames(&events, "lazy::second"), 0);
+        assert_eq!(open_frames(&events, "slow::not_taken"), 0);
+        assert_eq!(open_frames(&events, "slow::taken"), 1);
+    }
+
+    #[cfg(feature = "disable-profiling")]
+    #[test]
+    fn guard_if_skips_condition_when_disabled() {
+        let mut cond_ran = false;
+        let _g = guard_if!(
+            {
+                cond_ran = true;
+                true
+            },
+            "disabled::cond"
+        );
+        assert!(!cond_ran);
     }
 }

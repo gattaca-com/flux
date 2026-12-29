@@ -3,9 +3,11 @@
 //! A [`Session`] wraps one rustls connection. The transport hands it socket
 //! bytes to decrypt, plaintext to encrypt, and flushes whatever the session
 //! wants to send. Clients verify against the Mozilla roots by default; servers
-//! use the caller's [`ServerConfig`]. The crypto provider is explicit (ring)
-//! and never installed process-wide, so a host using another provider is
-//! unaffected.
+//! use the caller's [`ServerConfig`]. Flux's own configs name the aws-lc-rs
+//! provider and never install one process-wide. The `tls` feature enables
+//! rustls's `aws-lc-rs` feature, so a host that also enables `ring` has two
+//! providers and must install a process default before calling a
+//! provider-less builder such as `ClientConfig::builder()`.
 //!
 //! Without the `tls` feature `Session` is uninhabited: the transport keeps
 //! its `Option<Session>` fields, they are always `None`, and no TLS
@@ -36,17 +38,17 @@ mod enabled {
         ClientConnection, Connection, RootCertStore, ServerConnection, pki_types::ServerName,
     };
 
-    /// The shared default: Mozilla roots over the ring provider.
+    /// The shared default: Mozilla roots over the aws-lc-rs provider.
     fn default_config() -> Arc<ClientConfig> {
         static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
         CONFIG
             .get_or_init(|| {
                 let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
                 Arc::new(
                     ClientConfig::builder_with_provider(provider)
                         .with_safe_default_protocol_versions()
-                        .expect("ring supports standard TLS")
+                        .expect("aws-lc-rs supports standard TLS")
                         .with_root_certificates(roots)
                         .with_no_client_auth(),
                 )
@@ -59,7 +61,8 @@ mod enabled {
         server: Option<ServerName<'static>>,
         config: Option<Arc<ClientConfig>>,
         conn: Option<Connection>,
-        /// Servers advertising ALPN reject peers that negotiate none.
+        /// Servers advertising ALPN without `http/1.1` reject peers that
+        /// negotiate none.
         require_alpn: bool,
         started: Option<Instant>,
         /// Whether the connection has been reported once. Accepted sockets
@@ -93,7 +96,10 @@ mod enabled {
         /// Server side of an accepted socket; the handshake starts with the
         /// peer's first flight.
         pub(crate) fn accept(config: Arc<ServerConfig>) -> Result<Self, rustls::Error> {
-            let require_alpn = !config.alpn_protocols.is_empty();
+            // A peer offering no ALPN speaks HTTP/1.1, since HTTP/2 over TLS
+            // requires `h2`.
+            let require_alpn = !config.alpn_protocols.is_empty() &&
+                !config.alpn_protocols.iter().any(|protocol| protocol == b"http/1.1");
             let mut conn = ServerConnection::new(config)?;
             conn.set_buffer_limit(None);
             Ok(Self {
@@ -192,6 +198,10 @@ mod enabled {
             }
             self.fill(socket, buf)
         }
+        /// Whether decrypted bytes wait for the next [`Self::read_plain`].
+        pub(crate) fn has_plain(&self) -> bool {
+            self.served < self.plain.len()
+        }
         /// Pulls socket reads through the session until it yields plaintext,
         /// decrypting straight into `buf` and spilling only what will not fit.
         fn fill<R: io::Read>(&mut self, socket: &mut R, buf: &mut [u8]) -> io::Result<usize> {
@@ -213,7 +223,11 @@ mod enabled {
                 let mut pending = &cipher[..read];
                 let mut filled = 0;
                 while !pending.is_empty() {
-                    conn.read_tls(&mut pending)?;
+                    // Zero only once the peer's close_notify is processed:
+                    // rustls then takes no more bytes and ignores the rest.
+                    if conn.read_tls(&mut pending)? == 0 {
+                        return Ok(filled)
+                    }
                     conn.process_new_packets().map_err(io::Error::other)?;
                     if *require_alpn && !conn.is_handshaking() && conn.alpn_protocol().is_none() {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS requires ALPN"));
@@ -285,6 +299,9 @@ mod disabled {
             _socket: &mut R,
             _buf: &mut [u8],
         ) -> io::Result<usize> {
+            unreachable!("the tls feature is off, so no session exists")
+        }
+        pub(crate) fn has_plain(&self) -> bool {
             unreachable!("the tls feature is off, so no session exists")
         }
     }

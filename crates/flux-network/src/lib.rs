@@ -1,4 +1,5 @@
-//! TCP and reliable, unordered UDP groups sharing one poll.
+//! TCP and reliable, unordered UDP connections sharing one poll, and UDP
+//! pub/sub.
 //!
 //! Use [`Network`] for an owned poll or [`NetworkWithExternalPoll`] for an
 //! existing one.
@@ -10,10 +11,13 @@ pub mod network;
 mod tcp;
 pub mod tls;
 pub mod udp;
+pub mod udp_v2;
+pub mod websocket;
 
 pub use mio::Token;
 pub use network::{
     Event, Framing, Group, GroupConfig, Network, NetworkCore, NetworkEvent, NetworkTelemetry,
     NetworkWithExternalPoll, PayloadBuf, ReplayPolicy, TcpGroupConfig, UdpGroupConfig,
+    UdpGroupConfigV2,
 };
 pub use udp::UdpConfig;

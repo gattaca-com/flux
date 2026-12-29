@@ -179,6 +179,17 @@ fn leaf_impl(last: &Ident, name_tokens: &TokenStream2) -> TokenStream2 {
             ) {
                 visitor.visit_leaf(self);
             }
+            fn visit_leaf_type<F, V: ::flux_versioned_types::VisitorLeafType<F>>(
+                name: &str,
+                wrap: impl Fn(Self) -> F,
+                visitor: &mut V,
+            ) -> bool {
+                let named = name == #name_tokens;
+                if named {
+                    visitor.visit_leaf_type::<Self>(wrap);
+                }
+                named
+            }
             fn decode_blob<U: ::flux_versioned_types::Versioned>(
                 blob: &::flux_versioned_types::Blob,
                 scratch: &mut ::flux_versioned_types::Scratch,
@@ -199,6 +210,29 @@ fn leaf_impl(last: &Ident, name_tokens: &TokenStream2) -> TokenStream2 {
             ) -> Option<::core::result::Result<U, ::flux_versioned_types::DecodeError>> {
                 if blob.type_name() == #name_tokens && blob.is::<Self>() {
                     Some(blob.decode_into::<U, Self, F>(scratch, f))
+                } else {
+                    None
+                }
+            }
+            fn decompress_blob(
+                blob: &::flux_versioned_types::Blob,
+                payload: &mut ::flux_versioned_types::Scratch,
+            ) -> Option<::core::result::Result<(), ::flux_versioned_types::DecodeError>> {
+                if blob.type_name() == #name_tokens && blob.is::<Self>() {
+                    Some(blob.decompress_payload::<Self>(payload))
+                } else {
+                    None
+                }
+            }
+            fn decode_blob_range_into<F: FnMut(::flux::timing::InternalMessage<Self>)>(
+                blob: &::flux_versioned_types::Blob,
+                payload: &::flux_versioned_types::Scratch,
+                start: usize,
+                n: usize,
+                f: F,
+            ) -> Option<::core::result::Result<(), ::flux_versioned_types::DecodeError>> {
+                if blob.type_name() == #name_tokens && blob.is::<Self>() {
+                    Some(blob.decode_range_into::<Self, F>(payload, start, n, f))
                 } else {
                     None
                 }

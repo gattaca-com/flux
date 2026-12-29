@@ -49,11 +49,29 @@ pub trait VisitorVersionedLeaf {
     fn visit_leaf<L: Versioned>(&mut self, leaf: &L);
 }
 
+/// Takes the leaf type a wire name resolves to, with how its values become
+/// `F`.
+pub trait VisitorLeafType<F> {
+    fn visit_leaf_type<L: Versioned>(&mut self, wrap: impl Fn(L) -> F);
+}
+
 pub trait HasVersionedLeaves: Copy {
     /// Wire name of every leaf position reachable from this type.
     const LEAF_NAMES: &'static [&'static str];
 
     fn visit_leaf<V: VisitorVersionedLeaf>(&self, visitor: &mut V);
+
+    /// Hands `visitor` the leaf type at wire name `name`, with `wrap` applied
+    /// after the variants that lead to it; false when no leaf position has
+    /// that name. Pass `|f| f` to get values of `Self`. The derive and the
+    /// versioned macros generate it; the default finds no leaf.
+    fn visit_leaf_type<F, V: VisitorLeafType<F>>(
+        _name: &str,
+        _wrap: impl Fn(Self) -> F,
+        _visitor: &mut V,
+    ) -> bool {
+        false
+    }
 
     /// `None` when `blob`'s name and type match none of this type's positions.
     fn decode_blob<U: Versioned>(blob: &Blob, scratch: &mut Scratch) -> Option<Decoded<U, Self>>;
@@ -72,6 +90,21 @@ pub trait HasVersionedLeaves: Copy {
             meta
         }))
     }
+
+    /// Decompresses `blob`'s messages into `payload` for
+    /// [`decode_blob_range_into`](Self::decode_blob_range_into); `None` as for
+    /// [`decode_blob`](Self::decode_blob).
+    fn decompress_blob(blob: &Blob, payload: &mut Scratch) -> Option<Result<(), DecodeError>>;
+
+    /// Messages `start..start + n` of `blob`, from the `payload`
+    /// [`decompress_blob`](Self::decompress_blob) filled.
+    fn decode_blob_range_into<F: FnMut(InternalMessage<Self>)>(
+        blob: &Blob,
+        payload: &Scratch,
+        start: usize,
+        n: usize,
+        f: F,
+    ) -> Option<Result<(), DecodeError>>;
 }
 
 pub const fn concat_names<const N: usize>(parts: &[&'static [&'static str]]) -> [&'static str; N] {
@@ -123,4 +156,13 @@ pub const fn names_disjoint(a: &[&str], b: &[&str]) -> bool {
 
 pub const fn name_fits(name: &str) -> bool {
     name.len() <= TYPE_NAME_LEN
+}
+
+/// Whether `name` is one path component.
+///
+/// It must be non-empty, not `.` or `..`, and free of `/`, `\` and NUL. On a
+/// receiver a blob's `type_name` and any sender-supplied metadata are
+/// untrusted; check them with this before using them as a path component.
+pub fn name_is_path_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0'])
 }

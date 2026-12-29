@@ -15,21 +15,20 @@ fmt-check:
 
 clippy:
   cargo clippy --locked --all-features --no-deps --all-targets -- -D warnings
+  cargo clippy --locked -p flux-profiler --no-deps --all-targets -- -D warnings
+  cargo clippy --locked -p flux-profiler --features perf,alloc-profile,unpinned-threads,test-util --no-deps --all-targets -- -D warnings
 
 clippy-fix:
   cargo clippy --fix --locked --all-features --no-deps --all-targets -- -D warnings
 
 # Find unused deps: in crates (cargo machete) and in [workspace.dependencies].
 machete:
-  cargo install cargo-machete --locked && \
+  cargo install cargo-machete --locked --version 0.9.2 && \
   cargo machete && \
   ./scripts/check_workspace_deps.sh
 
 test:
   cargo test --workspace --all-features --locked
-
-# Validate, create, and push the workspace version tag from local main.
-release:
-  python3 .github/scripts/release.py --push-tag
+  cargo test -p flux-profiler --features perf,alloc-profile,unpinned-threads,test-util --locked
 
 lint: fmt clippy machete test

@@ -12,9 +12,9 @@ use super::{
 };
 
 pub const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-const INITIAL_WINDOW: i64 = 65_535;
-const MAX_WINDOW: i64 = 0x7fff_ffff;
-const MAX_HEADER_FIELDS: usize = 256;
+pub(super) const INITIAL_WINDOW: i64 = 65_535;
+pub(super) const MAX_WINDOW: i64 = 0x7fff_ffff;
+pub(super) const MAX_HEADER_FIELDS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Http2Config {
@@ -261,6 +261,17 @@ impl ServerConnection {
         self.goaway_last.is_some() || self.failed
     }
 
+    /// The client preface and its first SETTINGS frame have arrived.
+    pub(crate) fn peer_settings_received(&self) -> bool {
+        self.peer_settings
+    }
+
+    /// When a header block left incomplete by its CONTINUATION frames began
+    /// arriving.
+    pub(crate) fn incomplete_headers_at(&self) -> Option<IngestionTime> {
+        self.headers.as_ref().map(|block| block.received_at)
+    }
+
     /// Process complete frames and return the number of input bytes consumed.
     /// `received_at` is when the first byte of `input` arrived; requests
     /// report it for their HEADERS frame.
@@ -334,23 +345,33 @@ impl ServerConnection {
                 self.settings_ack_pending = false;
             }
             Payload::Settings { ack: false, settings } => {
+                let mut initial_window: Option<(i64, i64)> = None;
                 for (setting, value) in settings.iter() {
                     match setting {
                         1 => self.hpack_encoder.update_max_size(value as usize),
                         4 => {
-                            let delta = i64::from(value) - self.peer_initial_window;
-                            for stream in self.streams.values_mut() {
-                                stream.send_window += delta;
-                                if stream.send_window > MAX_WINDOW {
-                                    return Err(Error::FlowControl);
-                                }
-                            }
-                            self.peer_initial_window = i64::from(value);
+                            let value = i64::from(value);
+                            let largest = initial_window.map_or(value, |(_, max)| max.max(value));
+                            initial_window = Some((value, largest));
                         }
                         5 => self.peer_frame_size = value,
                         6 => self.peer_header_limit = value,
                         _ => {}
                     }
+                }
+                // Windows grow with the setting, so checking the largest
+                // value of the frame rejects any value that would overflow
+                // one; the last value is the one applied.
+                if let Some((last, largest)) = initial_window {
+                    let growth = largest - self.peer_initial_window;
+                    let delta = last - self.peer_initial_window;
+                    for stream in self.streams.values_mut() {
+                        if stream.send_window + growth > MAX_WINDOW {
+                            return Err(Error::FlowControl);
+                        }
+                        stream.send_window += delta;
+                    }
+                    self.peer_initial_window = last;
                 }
                 self.queue(kind::SETTINGS, flags::ACK, 0, &[])?;
                 handler(Event::Writable { stream_id: 0 });
@@ -902,7 +923,7 @@ fn request_head(headers: &[hpack::Header]) -> Result<RequestHead<'_>, Error> {
     })
 }
 
-fn regular_headers(headers: &[hpack::Header]) -> Result<Fields<'_>, Error> {
+pub(super) fn regular_headers(headers: &[hpack::Header]) -> Result<Fields<'_>, Error> {
     if !headers.iter().all(|header| matches!(header, hpack::Header::Field { .. })) {
         return Err(Error::Protocol);
     }
@@ -911,7 +932,9 @@ fn regular_headers(headers: &[hpack::Header]) -> Result<Fields<'_>, Error> {
     Ok(fields)
 }
 
-fn validate_fields<'a>(fields: impl Iterator<Item = (&'a str, &'a [u8])>) -> Result<(), Error> {
+pub(super) fn validate_fields<'a>(
+    fields: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Result<(), Error> {
     for (name, value) in fields {
         if matches!(
             name,
@@ -927,11 +950,13 @@ fn validate_fields<'a>(fields: impl Iterator<Item = (&'a str, &'a [u8])>) -> Res
     Ok(())
 }
 
-fn map_fields(fields: &HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
+pub(super) fn map_fields(fields: &HeaderMap) -> impl Iterator<Item = (&str, &[u8])> {
     fields.iter().map(|(name, value)| (name.as_str(), value.as_bytes()))
 }
 
-fn content_length<'a>(values: impl Iterator<Item = &'a [u8]>) -> Result<Option<u64>, Error> {
+pub(super) fn content_length<'a>(
+    values: impl Iterator<Item = &'a [u8]>,
+) -> Result<Option<u64>, Error> {
     let mut length = None;
     for value in values {
         if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {

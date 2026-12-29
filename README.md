@@ -7,6 +7,7 @@ The framework is built around pinned workers assigned to physical cores, and det
 ## where to look
 
 - **[`tile/mod.rs`](crates/flux/src/tile/mod.rs)** — core execution unit. One per physical core, pinned with affinity and optionally assigned a Linux nice value while retaining the default scheduler.
+- **[`tile/stack.rs`](crates/flux/src/tile/stack.rs)** — `TileStack`: several tiles sharing one pinned thread, each run once per round in the order added. For fewer cores than tiles.
 - **[`spine/mod.rs`](crates/flux/src/spine/mod.rs)** — wiring & dataflow layer. Single struct holding all queues and shared data. Tiles read and write through a SpineAdapter that tracks work and stamps timing metadata automatically.
 - **[`queue/mod.rs`](crates/flux-communication/src/queue/mod.rs)** — seqlock-based broadcast queue. SPMC or MPMC. Shared-memory backed. No coordination between consumers — they track their own position and recover if lapped by the producers.
 - **[`seqlock.rs`](crates/flux-communication/src/seqlock.rs)** — seqlock impl that handles synchronisation.
@@ -16,30 +17,11 @@ The framework is built around pinned workers assigned to physical cores, and det
 
 ## creating a version tag
 
-Version tags are created locally because the GitHub organization IP allow list
-prevents standard GitHub-hosted runners from pushing them. Prepare the version
-by changing only `workspace.package.version` in the root `Cargo.toml`, refresh
-`Cargo.lock` with `cargo check --workspace --all-features`, run
-`cargo test --workspace --all-features --locked`, and merge those changes through
-a pull request. Then:
+Change only `workspace.package.version` in the root `Cargo.toml`. Refresh
+`Cargo.lock` with `cargo check --workspace --all-features`, and merge through a
+pull request.
 
-1. Use a machine whose public IP is in the organization allow list and whose Git
-   credentials can push tags to the repository.
-2. Update local `main` and make sure the worktree is clean:
-
-   ```console
-   git switch main
-   git pull --ff-only origin main
-   ```
-
-3. Create and push the tag:
-
-   ```console
-   just release
-   ```
-
-The command reads `workspace.package.version` from `Cargo.toml`, validates it
-against the existing version tags, and pushes an annotated tag such as `v0.2.0`.
-It refuses to run from another branch, with uncommitted changes, or when local
-`main` differs from `origin/main`. It creates only the Git tag; it does not create
-a GitHub Release or upload binaries.
+The `release` workflow then validates the version, runs the tests and the semver
+check, and pushes an annotated tag such as `v0.2.0`. It creates only the Git tag,
+not a GitHub Release or binaries. If a run fails, fix the cause and re-run the
+workflow by hand.

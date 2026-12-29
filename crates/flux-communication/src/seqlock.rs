@@ -48,6 +48,18 @@ impl<T: Copy> Seqlock<T> {
             return Err(ReadError::Empty);
         }
 
+        self.read_validated(result, expected_version)
+    }
+
+    /// Copy the payload after the caller has already observed
+    /// `version == expected_version` with `Acquire` ordering, then re-verify
+    /// that `version` has not advanced.
+    #[inline]
+    pub(crate) fn read_validated(
+        &self,
+        result: &mut T,
+        expected_version: u64,
+    ) -> Result<(), ReadError> {
         *result = unsafe { *self.data.get() };
         // Keeps the data reads before the version re-check. What we ideally want is
         // a load(Release), but the Release ordering is not available on loads.

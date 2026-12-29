@@ -2,7 +2,7 @@
 
 use std::{
     io::{Cursor, ErrorKind, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     ops::ControlFlow,
     time::{Duration, Instant},
 };
@@ -10,7 +10,10 @@ use std::{
 use bytes::{BufMut, BytesMut};
 use flux_timing::Nanos;
 
-use super::{Code, GrpcConfig, GrpcServer, MessageDecoder, Request, Response, Route, Status};
+use super::{
+    ClientEvent, Code, GrpcClient, GrpcClientConfig, GrpcConfig, GrpcServer, MessageDecoder,
+    Request, Response, Route, Status,
+};
 use crate::{
     Network, PayloadBuf,
     http2::{self, Decoder, Payload, encode_frame, flags, hpack, kind},
@@ -89,9 +92,8 @@ fn literal(block: &mut Vec<u8>, name: &str, value: &str) {
     block.extend_from_slice(value.as_bytes());
 }
 
-/// HEADERS for `path` (POST, http), then `message` if any. The last frame ends
-/// the request.
-fn request(id: u32, path: &str, content_type: &str, message: Option<&[u8]>) -> Vec<u8> {
+/// HEADERS for `path` (POST, http).
+fn headers(id: u32, path: &str, content_type: &str, end_stream: bool) -> Vec<u8> {
     let mut block = vec![0x83, 0x86];
     literal(&mut block, ":path", path);
     literal(&mut block, ":authority", "localhost");
@@ -99,8 +101,15 @@ fn request(id: u32, path: &str, content_type: &str, message: Option<&[u8]>) -> V
     literal(&mut block, "te", "trailers");
     literal(&mut block, "authorization", "Bearer token");
     let mut wire = Vec::new();
-    let end = if message.is_none() { flags::END_STREAM } else { 0 };
+    let end = if end_stream { flags::END_STREAM } else { 0 };
     frame(&mut wire, kind::HEADERS, flags::END_HEADERS | end, id, &block);
+    wire
+}
+
+/// HEADERS for `path` (POST, http), then `message` if any. The last frame ends
+/// the request.
+fn request(id: u32, path: &str, content_type: &str, message: Option<&[u8]>) -> Vec<u8> {
+    let mut wire = headers(id, path, content_type, message.is_none());
     if let Some(message) = message {
         frame(&mut wire, kind::DATA, flags::END_STREAM, id, &framed(message));
     }
@@ -294,16 +303,68 @@ fn unary_calls_reply_and_reject() {
 }
 
 #[test]
+fn client_calls_reply_and_finish_with_their_status() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let mut net = Network::default();
+    let mut client = GrpcClient::new(&mut net, GrpcClientConfig::default()).unwrap();
+    let channel = client.connect(&mut net, harness.addr, "localhost");
+    let mut metadata = http::HeaderMap::new();
+    metadata.insert("authorization", http::HeaderValue::from_static("Bearer token"));
+    let unary = client.rpc(channel, "/test.Echo/Unary", &metadata).unwrap();
+    let missing = client.rpc(channel, "/test.Echo/Missing", &metadata).unwrap();
+    // Past the initial window, so the request waits for the server's credit.
+    let large = vec![7; 200_000];
+
+    let (mut calls, mut messages, mut finished) = (None, Vec::new(), Vec::new());
+    let end = Instant::now() + TIMEOUT;
+    while finished.len() < 3 {
+        assert!(Instant::now() < end, "timed out; finished {finished:?}");
+        harness.server.poll(&mut harness.net, echo);
+        let mut connected = false;
+        client.poll(&mut net, |event| match event {
+            ClientEvent::Connected(_) => connected = true,
+            ClientEvent::Message { call, message } => messages.push((call, message.to_vec())),
+            ClientEvent::Finished { call, status } => finished.push((call, status)),
+            ClientEvent::Disconnected(_) => panic!("disconnected"),
+        });
+        if connected {
+            let mut call = |rpc, message| client.call(rpc, message).unwrap();
+            calls = Some([call(&unary, &b"hi"[..]), call(&missing, b""), call(&unary, &large)]);
+        }
+    }
+    let [hi, unknown, large_call] = calls.unwrap();
+    assert_eq!(messages, [(hi, b"hi".to_vec()), (large_call, large)]);
+    let status = |call| finished.iter().find(|(c, _)| *c == call).map(|(_, s)| s.clone());
+    assert_eq!(status(hi), Some(Status::ok()));
+    assert_eq!(status(large_call), Some(Status::ok()));
+    assert_eq!(status(unknown), Some(Status::new(Code::Unimplemented, "unknown method")));
+}
+
+#[test]
 fn received_at_is_when_the_headers_frame_started_arriving() {
     let mut harness = Harness::new(GrpcConfig::default());
     let mut client = harness.connect(65535);
-    let wire = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    // Accept and the preface are done before the timed request.
+    client.transport.send(&request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi")));
+    client.run(&mut harness, echo, ended(1));
+    let wire = request(3, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
     let start = Nanos::now();
-    // The HEADERS frame's first bytes, read on their own.
+    // The HEADERS frame's first bytes, read on their own, then a gap.
     client.transport.send(&wire[..4]);
-    let gap = Duration::from_millis(20);
-    let end = Instant::now() + gap;
-    while Instant::now() < end {
+    let (mut read, end) = (0, Instant::now() + TIMEOUT);
+    while read < 4 {
+        assert!(Instant::now() < end, "first bytes never read");
+        harness.net.poll_with(|event| {
+            if let crate::NetworkEvent::Message { payload, .. } = &event {
+                read += payload.len();
+            }
+            harness.server.on_event(&event, echo);
+        });
+        harness.server.drive(&mut harness.net);
+    }
+    let gap = flux_timing::Duration::from_millis(20);
+    let end = flux_timing::Instant::now() + gap;
+    while flux_timing::Instant::now() < end {
         harness.server.poll(&mut harness.net, echo);
     }
     let rest_sent = Nanos::now();
@@ -315,7 +376,7 @@ fn received_at_is_when_the_headers_frame_started_arriving() {
             timing = Some((request.received_at(), request.receive_duration()));
             echo(request, reply)
         },
-        ended(1),
+        ended(3),
     );
     let (received_at, receive_duration) = timing.unwrap();
     let received_at = received_at.real();
@@ -323,7 +384,7 @@ fn received_at_is_when_the_headers_frame_started_arriving() {
         start <= received_at && received_at < rest_sent,
         "{start:?} {received_at:?} {rest_sent:?}"
     );
-    assert!(receive_duration.0 >= gap.as_nanos() as u64, "{receive_duration:?}");
+    assert!(gap <= receive_duration, "{receive_duration:?}");
 }
 
 #[test]
@@ -455,6 +516,253 @@ fn lag_keeps_a_partly_written_message_whole() {
         .collect();
     assert_eq!(body, framed(b"first!"), "only the split message is completed");
     assert_eq!(got.last().unwrap().field("grpc-status"), Some("8"));
+}
+
+#[test]
+fn connection_output_is_bounded_across_streams() {
+    let mut harness = Harness::new(GrpcConfig { max_queued_bytes: 30, ..GrpcConfig::default() });
+    let mut client = harness.connect(0);
+    for id in (1..96).step_by(2) {
+        client.transport.send(&request(id, "/test.Feed/Subscribe", "application/grpc", Some(b"")));
+    }
+    let mut streams = Vec::new();
+    client.run(
+        &mut harness,
+        |request, _| {
+            streams.push(request.stream());
+            Response::Stream
+        },
+        |got| got.len() >= 48,
+    );
+    // Two 11-byte messages fit each stream's 30 bytes, but not all 48 streams'
+    // at once in the connection's 32 * 30.
+    let (mut queued, mut lagged) = (vec![0; streams.len()], 0);
+    for _ in 0..2 {
+        for (&stream, queued) in streams.iter().zip(&mut queued) {
+            match harness.server.send(stream, b"queued") {
+                Ok(()) => *queued += 11,
+                Err(super::Closed::Lagged) => {
+                    *queued = 0;
+                    lagged += 1;
+                }
+                Err(super::Closed::Ended) => {}
+            }
+        }
+    }
+    assert!(queued.iter().sum::<usize>() <= 32 * 30, "{queued:?}");
+    assert!(lagged > 0);
+    let finished = |got: &[(u32, Got)]| {
+        got.iter()
+            .filter(|(_, got)| matches!(got, Got::Headers(_, true)))
+            .map(|(_, got)| got.field("grpc-status").unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    client.run(&mut harness, |_, _| unreachable!(), |got| finished(got).len() >= lagged);
+    assert_eq!(finished(&client.got), vec!["8"; lagged]);
+}
+
+#[test]
+fn partly_written_messages_count_toward_the_connection_limit() {
+    let mut harness = Harness::new(GrpcConfig { max_queued_bytes: 30, ..GrpcConfig::default() });
+    // A one-byte window splits every message, leaving 10 of its 11 bytes.
+    let mut client = harness.connect(1);
+    for id in (1..200).step_by(2) {
+        client.transport.send(&request(id, "/test.Feed/Subscribe", "application/grpc", Some(b"")));
+    }
+    let mut streams = Vec::new();
+    client.run(
+        &mut harness,
+        |request, _| {
+            streams.push(request.stream());
+            Response::Stream
+        },
+        |got| got.len() >= 100,
+    );
+    let sent =
+        streams.iter().filter(|&&stream| harness.server.send(stream, b"queued").is_ok()).count();
+    assert!(10 * sent <= 32 * 30, "{sent} streams hold a partly written message");
+}
+
+#[test]
+fn connection_request_buffers_are_bounded_across_streams() {
+    let mut harness = Harness::new(GrpcConfig { max_message_size: 100, ..GrpcConfig::default() });
+    let mut client = harness.connect(65535);
+    // 99 bytes of a 100-byte message on each stream; the connection holds at
+    // most 32 * 100, so 32 streams fit and the rest are refused.
+    let message = framed(&[1; 100]);
+    let ids: Vec<u32> = (1..72).step_by(2).collect();
+    for &id in &ids {
+        let mut wire = headers(id, "/test.Echo/Unary", "application/grpc", false);
+        frame(&mut wire, kind::DATA, 0, id, &message[..104]);
+        client.transport.send(&wire);
+    }
+    client.run(
+        &mut harness,
+        |_, _| unreachable!(),
+        |got| ids[32..].iter().all(|&id| ended(id)(got)),
+    );
+    for &id in &ids[32..] {
+        assert_eq!(client.stream(id)[0].field("grpc-status"), Some("8"));
+    }
+    assert!(ids[..32].iter().all(|&id| client.stream(id).is_empty()));
+}
+
+#[test]
+fn listeners_share_the_connection_cap_until_a_slot_frees() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let other_addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    harness.server.listen(&mut harness.net, other_addr).unwrap();
+    let mut first = harness.connect(65535);
+    let complete = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    first.transport.send(&complete);
+    first.run(&mut harness, echo, ended(1));
+    // Set while `first` is open, so the cap counts it.
+    harness.server.set_max_connections(&mut harness.net, 1);
+
+    harness.addr = other_addr;
+    let mut refused = harness.connect(65535);
+    refused.run(&mut harness, echo, |got| got.contains(&(0, Got::Closed)));
+
+    drop(first);
+    let end = Instant::now() + TIMEOUT;
+    while !harness.server.is_idle() {
+        assert!(Instant::now() < end, "connection never disconnected");
+        harness.server.poll(&mut harness.net, echo);
+    }
+    let mut next = harness.connect(65535);
+    next.transport.send(&complete);
+    next.run(&mut harness, echo, ended(1));
+}
+
+#[test]
+fn one_address_holds_at_most_its_connection_limit() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let v4_addr = harness.addr;
+    let v6_addr = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    harness.server.listen(&mut harness.net, v6_addr).unwrap();
+    harness.server.set_max_connections_per_ip(&mut harness.net, 1);
+    let complete = request(1, "/test.Echo/Unary", "application/grpc", Some(b"hi"));
+    let mut first = harness.connect(65535);
+    first.transport.send(&complete);
+    first.run(&mut harness, echo, ended(1));
+
+    let mut refused = harness.connect(65535);
+    refused.run(&mut harness, echo, |got| got.contains(&(0, Got::Closed)));
+    harness.addr = v6_addr;
+    let mut other = harness.connect(65535);
+    other.transport.send(&complete);
+    other.run(&mut harness, echo, ended(1));
+
+    drop((first, other));
+    let end = Instant::now() + TIMEOUT;
+    while !harness.server.is_idle() {
+        assert!(Instant::now() < end, "connections never disconnected");
+        harness.server.poll(&mut harness.net, echo);
+    }
+    harness.addr = v4_addr;
+    let mut next = harness.connect(65535);
+    next.transport.send(&complete);
+    next.run(&mut harness, echo, ended(1));
+}
+
+#[test]
+fn incomplete_requests_close_the_connection_at_the_deadline() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    harness.server.set_partial_input_timeout(flux_timing::Duration::from_millis(50));
+    let mut partial_frame = harness.connect(65535);
+    let mut partial_headers = harness.connect(65535);
+    let mut partial_message = harness.connect(65535);
+    let mut partial_prefix = harness.connect(65535);
+    let mut open_request = harness.connect(65535);
+    let silent = TcpStream::connect(harness.addr).unwrap();
+    let mut partial_preface = TcpStream::connect(harness.addr).unwrap();
+    partial_preface.write_all(&http2::CLIENT_PREFACE[..10]).unwrap();
+    let path = "/test.Echo/Unary";
+    let mut head = headers(1, path, "application/grpc", false);
+    partial_frame.transport.send(&head[..8]);
+    head[4] &= !flags::END_HEADERS;
+    partial_headers.transport.send(&head);
+    let mut body = headers(1, path, "application/grpc", false);
+    frame(&mut body, kind::DATA, 0, 1, &framed(b"hi")[..6]);
+    partial_message.transport.send(&body);
+    let mut prefix = headers(1, path, "application/grpc", false);
+    frame(&mut prefix, kind::DATA, 0, 1, &framed(b"hi")[..3]);
+    partial_prefix.transport.send(&prefix);
+    let mut open = headers(1, "/test.Feed/Subscribe", "application/grpc", false);
+    frame(&mut open, kind::DATA, 0, 1, &framed(b""));
+    open_request.transport.send(&open);
+    open_request.run(&mut harness, |_, _| Response::Stream, |got| !got.is_empty());
+
+    for client in
+        [&mut partial_frame, &mut partial_headers, &mut partial_message, &mut partial_prefix]
+    {
+        client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
+    }
+    for mut socket in [silent, partial_preface] {
+        socket.set_nonblocking(true).unwrap();
+        let end = Instant::now() + TIMEOUT;
+        let mut buf = [0; 256];
+        loop {
+            assert!(Instant::now() < end, "connection in setup never closed");
+            harness.server.poll(&mut harness.net, |_, _| unreachable!());
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Err(e) if e.kind() != ErrorKind::WouldBlock => break,
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
+    open_request.transport.send(&request(3, path, "application/grpc", Some(b"hi")));
+    open_request.run(&mut harness, echo, ended(3));
+    assert_eq!(open_request.stream(3).last().unwrap().field("grpc-status"), Some("0"));
+}
+
+#[test]
+fn idle_connections_get_goaway_and_close() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    let timeout = flux_timing::Duration::from_millis(50);
+    harness.server.set_idle_timeout(timeout);
+    let path = "/test.Echo/Unary";
+    let mut finished = harness.connect(65535);
+    finished.transport.send(&request(1, path, "application/grpc", Some(b"hi")));
+    finished.run(&mut harness, echo, ended(1));
+    let mut waiting = harness.connect(65535);
+    waiting.transport.send(&headers(1, path, "application/grpc", false));
+    let mut streaming = harness.connect(65535);
+    streaming.transport.send(&request(1, "/test.Feed/Subscribe", "application/grpc", Some(b"")));
+    streaming.run(&mut harness, |_, _| Response::Stream, |got| !got.is_empty());
+
+    for client in [&mut finished, &mut waiting] {
+        client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
+        assert!(client.got.iter().any(|(_, got)| *got == Got::GoAway));
+    }
+    let end = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < end {
+        harness.server.poll(&mut harness.net, |_, _| unreachable!());
+    }
+    streaming.transport.send(&request(3, path, "application/grpc", Some(b"hi")));
+    streaming.run(&mut harness, echo, ended(3));
+    assert_eq!(streaming.stream(3).last().unwrap().field("grpc-status"), Some("0"));
+}
+
+#[test]
+fn idle_goaway_drains_an_accepted_request() {
+    let mut harness = Harness::new(GrpcConfig::default());
+    harness.server.set_idle_timeout(flux_timing::Duration::from_millis(200));
+    let mut client = harness.connect(65535);
+    client.transport.send(&headers(1, "/test.Echo/Unary", "application/grpc", false));
+    let message = framed(b"hi");
+    let mut data = Vec::new();
+    frame(&mut data, kind::DATA, 0, 1, &message[..6]);
+    client.transport.send(&data);
+    client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::GoAway)));
+
+    data.clear();
+    frame(&mut data, kind::DATA, flags::END_STREAM, 1, &message[6..]);
+    client.transport.send(&data);
+    client.run(&mut harness, echo, ended(1));
+    assert_eq!(client.stream(1).last().unwrap().field("grpc-status"), Some("0"));
+    client.run(&mut harness, |_, _| unreachable!(), |got| got.contains(&(0, Got::Closed)));
 }
 
 #[test]
@@ -624,7 +932,7 @@ mod tls {
     fn tls_listener_marks_calls() {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = key.cert.der().clone();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut server_config = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()

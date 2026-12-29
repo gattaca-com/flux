@@ -14,9 +14,10 @@ use rustc_hash::FxHashMap;
 use tracing::warn;
 
 use crate::{
-    tcp::{DEFAULT_TCP_USER_TIMEOUT_MS, TcpManager},
+    tcp::{DEFAULT_TCP_USER_TIMEOUT_MS, ListenAt, TcpManager},
     tls::Session,
     udp::{UdpConfig, UdpManager},
+    udp_v2::{PubSubGroup, UdpManager as UdpManagerV2},
 };
 
 /// Controls emission of network latency and alloc telemetry.
@@ -260,6 +261,7 @@ pub struct TcpGroupConfig {
     pub max_backlog_bytes: Option<usize>,
     /// Largest accepted or emitted frame payload. For [`Framing::Raw`], this
     /// caps a single send and bounds each received read chunk.
+    /// [`NetworkCore::set_max_recv_frame_size`] accepts less.
     pub max_frame_size: usize,
     /// Wire encoding used by this group.
     pub framing: Framing,
@@ -278,6 +280,10 @@ pub struct TcpGroupConfig {
     /// disconnected the limit is hard: sends that would exceed it are
     /// rejected at once.
     pub max_backlog_frames: Option<(usize, Duration)>,
+    /// Most connections a listener accepts per poll. The rest stay queued in
+    /// the kernel and are accepted on later polls, so a burst of connections
+    /// can't stall one poll. `None` accepts until the queue is empty.
+    pub max_accepts_per_poll: Option<usize>,
 }
 
 impl Default for TcpGroupConfig {
@@ -300,6 +306,7 @@ impl Default for TcpGroupConfig {
             telemetry: NetworkTelemetry::Disabled,
             replay: ReplayPolicy::Replay,
             max_backlog_frames: None,
+            max_accepts_per_poll: None,
         }
     }
 }
@@ -412,11 +419,58 @@ impl Default for UdpGroupConfig {
     }
 }
 
+/// Settings for a group of two-way, reliable, unordered UDP connections over
+/// wire v2, which packs messages into shared datagrams. Doesn't interoperate
+/// with [`UdpGroupConfig`] (v1) peers.
+///
+/// Also configures a [`GroupConfig::UdpPublisher`] or
+/// [`GroupConfig::UdpSubscriber`] group.
+///
+/// A peer's on-connect message is delivered right after its `Accepted` or
+/// `Connected`. A connection that falls a `send_window` behind or goes silent
+/// for `peer_timeout` is lost with whatever was queued on it.
+#[derive(Clone)]
+pub struct UdpGroupConfigV2 {
+    pub name: &'static str,
+    pub udp: UdpConfig,
+    pub on_connect_msg: Option<Vec<u8>>,
+    pub socket_buf_size: Option<usize>,
+    pub peer_timeout: Duration,
+    pub telemetry: NetworkTelemetry,
+}
+
+impl Default for UdpGroupConfigV2 {
+    fn default() -> Self {
+        Self {
+            name: "udp",
+            udp: UdpConfig::default(),
+            on_connect_msg: None,
+            socket_buf_size: None,
+            peer_timeout: Duration::from_secs(10),
+            telemetry: NetworkTelemetry::Disabled,
+        }
+    }
+}
+
 /// A group fixes its transport and configuration for its lifetime.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum GroupConfig {
     Tcp(TcpGroupConfig),
     Udp(UdpGroupConfig),
+    UdpV2(UdpGroupConfigV2),
+    /// Sends one stream to every subscriber of its listeners. A subscriber is
+    /// `Accepted` once its first ack proves it receives at its address, a
+    /// round trip after it joins, and then gets everything from where it
+    /// joined. One that leaves, times out or falls a `send_window` behind is
+    /// `Disconnected`. It listens and broadcasts, and takes no per-token
+    /// sends.
+    UdpPublisher(UdpGroupConfigV2),
+    /// Subscribes to publishers' streams, joining at their live end.
+    /// `connect` subscribes. A joined subscription is `Connected`, and a lost
+    /// one is `Disconnected` until it rejoins on its own; `disconnect` leaves
+    /// and rejoins. It neither listens nor sends.
+    UdpSubscriber(UdpGroupConfigV2),
 }
 
 impl GroupConfig {
@@ -425,6 +479,9 @@ impl GroupConfig {
         match &mut self {
             Self::Tcp(config) => config.socket_buf_size = Some(bytes),
             Self::Udp(config) => config.socket_buf_size = Some(bytes),
+            Self::UdpV2(config) | Self::UdpPublisher(config) | Self::UdpSubscriber(config) => {
+                config.socket_buf_size = Some(bytes);
+            }
         }
         self
     }
@@ -440,6 +497,11 @@ impl From<UdpGroupConfig> for GroupConfig {
         Self::Udp(config)
     }
 }
+impl From<UdpGroupConfigV2> for GroupConfig {
+    fn from(config: UdpGroupConfigV2) -> Self {
+        Self::UdpV2(config)
+    }
+}
 
 /// Only live tokens occupy the route map; token identities are never reused.
 pub(crate) struct Tokens {
@@ -452,11 +514,20 @@ impl Tokens {
         Self { next: range.start, range, groups: FxHashMap::default() }
     }
     pub(crate) fn allocate(&mut self, group: Group) -> Token {
-        assert!(self.next < self.range.end, "network token range {:?} exhausted", self.range);
+        self.try_allocate(group)
+            .unwrap_or_else(|| panic!("network token range {:?} exhausted", self.range))
+    }
+    pub(crate) fn try_allocate(&mut self, group: Group) -> Option<Token> {
+        if self.next >= self.range.end {
+            return None;
+        }
         let token = Token(self.next);
         self.next += 1;
         self.groups.insert(token, group);
-        token
+        Some(token)
+    }
+    pub(crate) fn can_allocate(&self) -> bool {
+        self.next < self.range.end
     }
     pub(crate) fn retire(&mut self, token: Token) {
         self.groups.remove(&token);
@@ -466,6 +537,8 @@ impl Tokens {
 enum GroupState {
     Tcp(Box<TcpManager>),
     Udp(Box<UdpManager>),
+    UdpV2(Box<UdpManagerV2>),
+    PubSub(Box<PubSubGroup>),
 }
 
 /// Groups of TCP connections and reliable UDP sessions sharing one poll.
@@ -518,6 +591,20 @@ impl Network {
                 }
                 GroupState::Udp(udp) => {
                     assert!(udp.is_empty(), "attach dcache before creating endpoints");
+                }
+                GroupState::UdpV2(udp) => {
+                    assert!(udp.is_empty(), "attach dcache before creating endpoints");
+                    assert!(
+                        udp.max_message_size() <= dcache.capacity(),
+                        "udp max_message_size exceeds dcache capacity"
+                    );
+                }
+                GroupState::PubSub(pubsub) => {
+                    assert!(pubsub.is_empty(), "attach dcache before creating endpoints");
+                    assert!(
+                        pubsub.max_message_size() <= dcache.capacity(),
+                        "udp max_message_size exceeds dcache capacity"
+                    );
                 }
             }
         }
@@ -636,6 +723,13 @@ impl NetworkCore {
         }
     }
 
+    fn assert_fits_dcache(&self, config: &UdpGroupConfigV2) {
+        assert!(
+            self.dcache.as_deref().is_none_or(|dc| config.udp.max_message_size <= dc.capacity()),
+            "udp max_message_size exceeds dcache capacity"
+        );
+    }
+
     #[must_use = "the group handle identifies listeners and outbound endpoints"]
     pub fn add_group(&mut self, config: impl Into<GroupConfig>) -> Group {
         let group = Group(self.groups.len());
@@ -648,6 +742,18 @@ impl NetworkCore {
                 GroupState::Tcp(Box::new(TcpManager::new(config, group)))
             }
             GroupConfig::Udp(config) => GroupState::Udp(Box::new(UdpManager::new(config, group))),
+            GroupConfig::UdpV2(config) => {
+                self.assert_fits_dcache(&config);
+                GroupState::UdpV2(Box::new(UdpManagerV2::new(config, group)))
+            }
+            GroupConfig::UdpPublisher(config) => {
+                self.assert_fits_dcache(&config);
+                GroupState::PubSub(Box::new(PubSubGroup::publisher(config, group)))
+            }
+            GroupConfig::UdpSubscriber(config) => {
+                self.assert_fits_dcache(&config);
+                GroupState::PubSub(Box::new(PubSubGroup::subscriber(config, group)))
+            }
         };
         self.groups.push(state);
         group
@@ -658,12 +764,32 @@ impl NetworkCore {
     pub fn listen(&mut self, group: Group, addr: SocketAddr) -> io::Result<Token> {
         match self.groups.get_mut(group.0) {
             Some(GroupState::Tcp(tcp)) => {
-                tcp.listen(self.poller.registry(), addr, &mut self.tokens)
+                tcp.listen(self.poller.registry(), ListenAt::Addr(addr), &mut self.tokens)
             }
             Some(GroupState::Udp(udp)) => {
                 udp.listen(self.poller.registry(), addr, &mut self.tokens)
             }
+            Some(GroupState::UdpV2(udp)) => {
+                udp.listen(self.poller.registry(), addr, &mut self.tokens)
+            }
+            Some(GroupState::PubSub(pubsub)) => {
+                pubsub.listen(self.poller.registry(), addr, &mut self.tokens)
+            }
             None => Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown group")),
+        }
+    }
+    /// [`Self::listen`] on a socket that is already bound and listening, such
+    /// as one a service manager kept across a restart. TCP groups only.
+    pub fn listen_on(
+        &mut self,
+        group: Group,
+        listener: std::net::TcpListener,
+    ) -> io::Result<Token> {
+        match self.groups.get_mut(group.0) {
+            Some(GroupState::Tcp(tcp)) => {
+                tcp.listen(self.poller.registry(), ListenAt::Socket(listener), &mut self.tokens)
+            }
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "requires a TCP group")),
         }
     }
     /// Registers an outbound endpoint and starts establishment. Its token
@@ -683,11 +809,85 @@ impl NetworkCore {
         config: std::sync::Arc<crate::tls::ServerConfig>,
     ) -> io::Result<Token> {
         match self.groups.get_mut(group.0) {
-            Some(GroupState::Tcp(tcp)) => {
-                tcp.listen_tls(self.poller.registry(), addr, &mut self.tokens, config)
-            }
+            Some(GroupState::Tcp(tcp)) => tcp.listen_tls(
+                self.poller.registry(),
+                ListenAt::Addr(addr),
+                &mut self.tokens,
+                config,
+            ),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "TLS requires a TCP group")),
         }
+    }
+    /// [`Self::listen_tls`] on a socket that is already bound and listening.
+    #[cfg(feature = "tls")]
+    pub fn listen_tls_on(
+        &mut self,
+        group: Group,
+        listener: std::net::TcpListener,
+        config: std::sync::Arc<crate::tls::ServerConfig>,
+    ) -> io::Result<Token> {
+        match self.groups.get_mut(group.0) {
+            Some(GroupState::Tcp(tcp)) => tcp.listen_tls(
+                self.poller.registry(),
+                ListenAt::Socket(listener),
+                &mut self.tokens,
+                config,
+            ),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "TLS requires a TCP group")),
+        }
+    }
+    /// Replaces the config of a listener from [`Self::listen_tls`]. Applies
+    /// to sockets accepted after the call; established sessions keep theirs.
+    #[cfg(feature = "tls")]
+    pub fn set_tls_config(
+        &mut self,
+        listener: Token,
+        config: std::sync::Arc<crate::tls::ServerConfig>,
+    ) -> io::Result<()> {
+        match self.tokens.groups.get(&listener).and_then(|group| self.groups.get_mut(group.0)) {
+            Some(GroupState::Tcp(tcp)) => tcp.set_tls_config(listener, config),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "not a TLS listener")),
+        }
+    }
+
+    /// Bounds how much a poll reads from each connection of a raw TCP group;
+    /// a later poll reads the rest. Unset, a poll reads until the socket is
+    /// empty. Panics for a UDP group.
+    pub fn set_max_read_bytes_per_poll(&mut self, group: Group, max_read_bytes: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.max_read_bytes_per_poll = max_read_bytes.max(1);
+    }
+
+    /// Lowers the largest frame payload a TCP group accepts to `max`, clamped
+    /// to `1..=max_frame_size`; frames it sends stay capped by
+    /// `max_frame_size`. A framed peer is disconnected when it sends a header
+    /// naming a longer payload, before that frame is delivered or its length
+    /// sizes a buffer. A raw group reads at most `max` at a time. Panics for a
+    /// UDP group.
+    pub fn set_max_recv_frame_size(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.max_recv_frame_size = max.clamp(1, tcp.config.max_frame_size);
+    }
+
+    /// Caps concurrent accepted connections across a TCP group's listeners,
+    /// TLS handshakes included; connections accepted past it are closed and
+    /// counted in a warning at most every 10 seconds. Unset, a group accepts
+    /// without limit. The cap bounds resources: it does not stop idle
+    /// connections from holding slots. Panics for a UDP group.
+    pub fn set_max_connections(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.set_max_connections(max);
+    }
+
+    /// Caps concurrent accepted connections from one peer address across a
+    /// TCP group's listeners, TLS handshakes included. An IPv4-mapped IPv6
+    /// address counts as IPv4, and other IPv6 addresses count by their /64.
+    /// Connections past it are closed and counted in the same warning as
+    /// [`Self::set_max_connections`]. Unset, a peer is limited only by the
+    /// group's cap. Panics for a UDP group.
+    pub fn set_max_connections_per_ip(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.set_max_connections_per_ip(max);
     }
 
     /// Bytes queued behind the socket for a TCP connection, or `None` if it
@@ -697,8 +897,34 @@ impl NetworkCore {
         let group = self.route(token)?;
         match &self.groups[group.0] {
             GroupState::Tcp(tcp) => tcp.pending_write_bytes(token),
-            GroupState::Udp(_) => None,
+            GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => None,
         }
+    }
+
+    fn tcp_group_of(&self, token: Token) -> io::Result<&TcpManager> {
+        let Some(group) = self.route(token) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown token"));
+        };
+        match &self.groups[group.0] {
+            GroupState::Tcp(tcp) => Ok(tcp),
+            GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "not a TCP group"))
+            }
+        }
+    }
+
+    /// Sets `TCP_CONGESTION` (e.g. `"bbr"` or `"cubic"`) on `token`'s TCP
+    /// socket. Linux-only; returns `Unsupported` on other platforms. Callers on
+    /// latency-sensitive loops should only pass algorithms already loaded in
+    /// the kernel, as Linux may invoke `request_module` otherwise.
+    pub fn set_tcp_congestion(&self, token: Token, algo: &str) -> io::Result<()> {
+        self.tcp_group_of(token)?.set_tcp_congestion(token, algo)
+    }
+
+    /// Reads `TCP_CONGESTION` from `token`'s TCP socket. Linux-only; returns
+    /// `Unsupported` on other platforms.
+    pub fn tcp_congestion(&self, token: Token) -> io::Result<String> {
+        self.tcp_group_of(token)?.tcp_congestion(token)
     }
     #[must_use]
     pub fn connect(&mut self, group: Group, addr: SocketAddr) -> Token {
@@ -707,6 +933,10 @@ impl NetworkCore {
                 tcp.connect(self.poller.registry(), addr, None, None, &mut self.tokens)
             }
             GroupState::Udp(udp) => udp.connect(self.poller.registry(), addr, &mut self.tokens),
+            GroupState::UdpV2(udp) => udp.connect(self.poller.registry(), addr, &mut self.tokens),
+            GroupState::PubSub(pubsub) => {
+                pubsub.connect(self.poller.registry(), addr, &mut self.tokens)
+            }
         }
     }
     /// Like [`Self::connect`], but every dial binds `local_ip` as the source
@@ -768,6 +998,8 @@ impl NetworkCore {
                 tcp.send_with(self.poller.registry(), token, &mut self.tokens, serialise)
             }
             GroupState::Udp(udp) => udp.send_with(self.poller.registry(), token, serialise),
+            GroupState::UdpV2(udp) => udp.send_with(self.poller.registry(), token, serialise),
+            GroupState::PubSub(_) => false,
         }
     }
     /// Sends `head` then `body` as one message. A plain TCP connection
@@ -791,6 +1023,12 @@ impl NetworkCore {
                     out.extend_from_slice(part);
                 }
             }),
+            GroupState::UdpV2(udp) => udp.send_with(self.poller.registry(), token, |buf| {
+                for part in parts {
+                    buf.extend_from_slice(part);
+                }
+            }),
+            GroupState::PubSub(_) => false,
         }
     }
     /// Sends a bounded batch. TCP stages one write; UDP retains message
@@ -813,6 +1051,10 @@ impl NetworkCore {
             GroupState::Udp(udp) => {
                 udp.send_many_with(self.poller.registry(), token, items, serialise)
             }
+            GroupState::UdpV2(udp) => {
+                udp.send_many_with(self.poller.registry(), token, items, serialise)
+            }
+            GroupState::PubSub(_) => false,
         }
     }
     /// Serializes once for all eligible peers in this group. Returns the number
@@ -827,6 +1069,8 @@ impl NetworkCore {
                 tcp.broadcast_with(self.poller.registry(), &mut self.tokens, serialise)
             }
             GroupState::Udp(udp) => udp.broadcast_with(self.poller.registry(), serialise),
+            GroupState::UdpV2(udp) => udp.broadcast_with(self.poller.registry(), serialise),
+            GroupState::PubSub(pubsub) => pubsub.broadcast_with(self.poller.registry(), serialise),
         }
     }
     pub fn broadcast_many_with<I, F>(&mut self, group: Group, items: I, serialise: F) -> usize
@@ -841,6 +1085,12 @@ impl NetworkCore {
             GroupState::Udp(udp) => {
                 udp.broadcast_many_with(self.poller.registry(), items, serialise)
             }
+            GroupState::UdpV2(udp) => {
+                udp.broadcast_many_with(self.poller.registry(), items, serialise)
+            }
+            GroupState::PubSub(pubsub) => {
+                pubsub.broadcast_many_with(self.poller.registry(), items, serialise)
+            }
         }
     }
     pub fn disconnect(&mut self, token: Token) -> bool {
@@ -848,6 +1098,8 @@ impl NetworkCore {
         match &mut self.groups[group.0] {
             GroupState::Tcp(tcp) => tcp.disconnect(self.poller.registry(), token, &mut self.tokens),
             GroupState::Udp(udp) => udp.disconnect(token),
+            GroupState::UdpV2(udp) => udp.disconnect(token),
+            GroupState::PubSub(pubsub) => pubsub.disconnect(token),
         }
     }
     /// Closes the connection or session once everything queued for it has
@@ -860,7 +1112,26 @@ impl NetworkCore {
                 tcp.disconnect_when_drained(self.poller.registry(), token, &mut self.tokens)
             }
             GroupState::Udp(udp) => udp.disconnect_when_drained(token),
+            GroupState::UdpV2(udp) => udp.disconnect_when_drained(token),
+            GroupState::PubSub(pubsub) => pubsub.disconnect_when_drained(token),
         }
+    }
+    /// Moves a TCP connection to `group`, whose limits and events it takes on
+    /// from here; no event reports the move. Returns the peer's address.
+    ///
+    /// The caller guarantees an established accepted connection that is open
+    /// for writes, and two [`Framing::Raw`] groups without replay or aligned
+    /// payloads and with the same `max_frame_size`: only then is the stream
+    /// state a connection carries the same in both.
+    pub(crate) fn move_to_group(&mut self, token: Token, group: Group) -> Option<SocketAddr> {
+        let from = self.tokens.groups.get(&token).copied()?;
+        let GroupState::Tcp(source) = &mut self.groups[from.0] else { return None };
+        let connection = source.release(token)?;
+        let peer_addr = connection.peer_addr;
+        let GroupState::Tcp(target) = &mut self.groups[group.0] else { return None };
+        target.adopt(connection);
+        self.tokens.groups.insert(token, group);
+        Some(peer_addr)
     }
     /// Permanently removes an endpoint or listener.
     pub fn remove(&mut self, token: Token) -> bool {
@@ -868,6 +1139,8 @@ impl NetworkCore {
         let removed = match &mut self.groups[group.0] {
             GroupState::Tcp(tcp) => tcp.remove(self.poller.registry(), token),
             GroupState::Udp(udp) => udp.remove(self.poller.registry(), token),
+            GroupState::UdpV2(udp) => udp.remove(self.poller.registry(), token),
+            GroupState::PubSub(pubsub) => pubsub.remove(self.poller.registry(), token),
         };
         if removed {
             self.tokens.retire(token);
@@ -879,6 +1152,7 @@ impl NetworkCore {
             match &mut self.groups[group.0] {
                 GroupState::Tcp(tcp) => tcp.pause_broadcast(token),
                 GroupState::Udp(udp) => udp.pause_broadcast(token),
+                GroupState::UdpV2(_) | GroupState::PubSub(_) => {}
             }
         }
     }
@@ -887,6 +1161,7 @@ impl NetworkCore {
             match &mut self.groups[group.0] {
                 GroupState::Tcp(tcp) => tcp.resume_broadcast(token),
                 GroupState::Udp(udp) => udp.resume_broadcast(token),
+                GroupState::UdpV2(_) | GroupState::PubSub(_) => {}
             }
         }
     }
@@ -894,6 +1169,7 @@ impl NetworkCore {
         self.tokens.groups.get(&token).is_some_and(|group| match &self.groups[group.0] {
             GroupState::Tcp(tcp) => tcp.is_broadcast_paused(token),
             GroupState::Udp(udp) => udp.is_broadcast_paused(token),
+            GroupState::UdpV2(_) | GroupState::PubSub(_) => false,
         })
     }
     /// Drops the messages queued for `token` that have not started going out,
@@ -904,6 +1180,7 @@ impl NetworkCore {
         match &mut self.groups[group.0] {
             GroupState::Tcp(tcp) => tcp.clear_backlog(token),
             GroupState::Udp(udp) => udp.clear_backlog(token),
+            GroupState::UdpV2(_) | GroupState::PubSub(_) => 0,
         }
     }
     /// Bytes accepted for `token` that have not reached its socket yet,
@@ -912,7 +1189,7 @@ impl NetworkCore {
         let Some(group) = self.tokens.groups.get(&token).copied() else { return 0 };
         match &self.groups[group.0] {
             GroupState::Tcp(tcp) => tcp.queued_bytes(token),
-            GroupState::Udp(_) => 0,
+            GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => 0,
         }
     }
     pub fn currently_disconnected(&self) -> impl Iterator<Item = Token> + '_ {
@@ -920,15 +1197,33 @@ impl NetworkCore {
             .iter()
             .filter_map(|group| match group {
                 GroupState::Tcp(tcp) => Some(tcp.currently_disconnected()),
-                GroupState::Udp(_) => None,
+                GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => None,
             })
             .flatten()
             .chain(
                 self.groups
                     .iter()
                     .filter_map(|group| match group {
-                        GroupState::Tcp(_) => None,
                         GroupState::Udp(udp) => Some(udp.currently_disconnected()),
+                        GroupState::Tcp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => None,
+                    })
+                    .flatten(),
+            )
+            .chain(
+                self.groups
+                    .iter()
+                    .filter_map(|group| match group {
+                        GroupState::UdpV2(udp) => Some(udp.currently_disconnected()),
+                        GroupState::Tcp(_) | GroupState::Udp(_) | GroupState::PubSub(_) => None,
+                    })
+                    .flatten(),
+            )
+            .chain(
+                self.groups
+                    .iter()
+                    .filter_map(|group| match group {
+                        GroupState::PubSub(pubsub) => Some(pubsub.currently_disconnected()),
+                        GroupState::Tcp(_) | GroupState::Udp(_) | GroupState::UdpV2(_) => None,
                     })
                     .flatten(),
             )
@@ -938,6 +1233,8 @@ impl NetworkCore {
             match group {
                 GroupState::Tcp(tcp) => tcp.force_reconnect(self.poller.registry()),
                 GroupState::Udp(udp) => udp.force_reconnect(self.poller.registry()),
+                GroupState::UdpV2(udp) => udp.force_reconnect(),
+                GroupState::PubSub(pubsub) => pubsub.force_reconnect(),
             }
         }
     }
@@ -948,6 +1245,8 @@ impl NetworkCore {
                     tcp.disconnect_outbound(self.poller.registry(), &mut self.tokens);
                 }
                 GroupState::Udp(udp) => udp.disconnect_outbound(),
+                GroupState::UdpV2(udp) => udp.disconnect_outbound(),
+                GroupState::PubSub(pubsub) => pubsub.disconnect_outbound(),
             }
         }
     }
@@ -959,10 +1258,15 @@ impl NetworkCore {
         let mut work = false;
         for group in &mut self.groups {
             work |= match group {
-                GroupState::Tcp(tcp) => {
-                    tcp.pre_poll(self.poller.registry(), &mut self.tokens, handler)
-                }
+                GroupState::Tcp(tcp) => tcp.pre_poll(
+                    self.poller.registry(),
+                    &mut self.tokens,
+                    self.dcache.as_deref(),
+                    handler,
+                ),
                 GroupState::Udp(udp) => udp.pre_poll(self.poller.registry(), handler),
+                GroupState::UdpV2(udp) => udp.pre_poll(self.poller.registry(), handler),
+                GroupState::PubSub(pubsub) => pubsub.pre_poll(self.poller.registry(), handler),
             };
         }
         work
@@ -976,6 +1280,8 @@ impl NetworkCore {
             work |= match group {
                 GroupState::Tcp(tcp) => tcp.post_poll(handler),
                 GroupState::Udp(udp) => udp.post_poll(&mut self.tokens, handler),
+                GroupState::UdpV2(udp) => udp.post_poll(&mut self.tokens, handler),
+                GroupState::PubSub(pubsub) => pubsub.post_poll(&mut self.tokens, handler),
             };
         }
         work
@@ -1004,6 +1310,24 @@ impl NetworkCore {
                     handler,
                 );
             }
+            GroupState::UdpV2(udp) => {
+                udp.handle_event(
+                    self.poller.registry(),
+                    event,
+                    &mut self.tokens,
+                    self.dcache.as_deref(),
+                    handler,
+                );
+            }
+            GroupState::PubSub(pubsub) => {
+                pubsub.handle_event(
+                    self.poller.registry(),
+                    event,
+                    &mut self.tokens,
+                    self.dcache.as_deref(),
+                    handler,
+                );
+            }
         }
     }
 }
@@ -1015,6 +1339,8 @@ impl Drop for NetworkCore {
             match group {
                 GroupState::Tcp(tcp) => tcp.close_all(registry),
                 GroupState::Udp(udp) => udp.close_all(registry),
+                GroupState::UdpV2(udp) => udp.close_all(registry),
+                GroupState::PubSub(pubsub) => pubsub.close_all(registry),
             }
         }
     }
@@ -1054,12 +1380,15 @@ impl NetworkWithExternalPoll {
             .groups
             .iter()
             .map(|group| match group {
+                GroupState::Tcp(tcp) if tcp.has_deferred_accepts() => Duration::ZERO,
                 GroupState::Tcp(tcp) => {
                     tcp.config.reconnect_interval.min(tcp.config.handshake_timeout).min(
                         tcp.config.max_backlog_frames.map_or(Duration::MAX, |(_, timeout)| timeout),
                     )
                 }
                 GroupState::Udp(udp) => udp.tick_interval(),
+                GroupState::UdpV2(udp) => udp.tick_interval(),
+                GroupState::PubSub(pubsub) => pubsub.tick_interval(),
             })
             .min()
             .unwrap_or_else(|| Duration::from_secs(1))

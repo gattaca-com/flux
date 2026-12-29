@@ -3,6 +3,7 @@
 
 use std::{collections::VecDeque, io, net::SocketAddr, os::fd::AsRawFd};
 
+use flux::{type_hash::TypeHash, type_hash_derive::TypeHash};
 use flux_communication::{
     Timer,
     queue::{Producer, Queue, QueueType},
@@ -75,16 +76,16 @@ fn send_datagram(socket: &UdpSocket, addr: SocketAddr, bytes: &[u8]) -> SendOutc
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct UdpSend {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, TypeHash)]
+pub struct UdpSend {
     pub sent_at: Instant,
     pub bytes: u32,
     pub datagrams: u32,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct UdpRetransmit {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, TypeHash)]
+pub struct UdpRetransmit {
     pub sent_at: Instant,
     pub bytes: u32,
     pub retries: u8,
@@ -99,7 +100,7 @@ fn latency_timer(telemetry: NetworkTelemetry, label: &str) -> Option<Timer> {
     Some(Timer::new(app_name, format!("udp_latency_{label}")))
 }
 
-fn telemetry_producer<T: Copy>(
+fn telemetry_producer<T: Copy + TypeHash>(
     telemetry: NetworkTelemetry,
     kind: &str,
     label: &str,
@@ -838,6 +839,7 @@ pub(crate) struct UdpPeer {
     /// When the next hello goes out while disconnected.
     hello_due: Instant,
     hello_backoff: u8,
+    hello_unanswered: Duration,
     ack_due: bool,
     /// Drop the session once every datagram is acked; sends are refused.
     close_when_drained: bool,
@@ -880,6 +882,7 @@ impl UdpPeer {
             last_send: now,
             hello_due: Instant::ZERO,
             hello_backoff: 0,
+            hello_unanswered: Duration::ZERO,
             ack_due: false,
             close_when_drained: false,
             latency: latency_timer(group.telemetry, &label),
@@ -975,6 +978,9 @@ impl UdpPeer {
         self.close_when_drained = false;
         self.remote_session = None;
         self.local_session = new_session;
+        // An ack still owed to the old session would go out under the new
+        // one and ack sequences the remote's new peer has only just sent.
+        self.ack_due = false;
         if drop_backlog {
             self.tx.clear(store);
         } else {
@@ -982,6 +988,7 @@ impl UdpPeer {
         }
         self.hello_due = Instant::ZERO;
         self.hello_backoff = 0;
+        self.hello_unanswered = Duration::ZERO;
     }
 
     /// Tells the sender of a datagram under `their_session` that the listener
@@ -1120,6 +1127,7 @@ impl UdpPeer {
         self.connected = true;
         let was = std::mem::replace(&mut self.ever_connected, true);
         self.hello_backoff = 0;
+        self.hello_unanswered = Duration::ZERO;
         Some(was)
     }
 
@@ -1168,6 +1176,24 @@ impl UdpPeer {
         if self.config.reliable {
             self.ack_due = true;
         }
+        let first_seq = header.seq - index as u64;
+        if total != 1 {
+            match self.rx.partials.iter().find(|p| p.first_seq == first_seq).map(|p| p.len) {
+                Some(known) if known != len => {
+                    debug!(%self.addr, len, index, "udp fragment disagrees on message length");
+                    return;
+                }
+                // With no partial, a message begun below the ack point can
+                // never complete. Its sequence is still taken: a reset need
+                // not land on a message boundary, and refusing it would have
+                // the sender resend it forever.
+                None if first_seq < self.rx.ack_next => {
+                    self.rx.accept(header.seq);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if !self.rx.accept(header.seq) {
             return;
         }
@@ -1184,13 +1210,8 @@ impl UdpPeer {
             return;
         }
 
-        let first_seq = header.seq - index as u64;
         let pos = self.partial_index(first_seq, len, total, header.send_ts);
         let partial = &mut self.rx.partials[pos];
-        if partial.len != len {
-            debug!(%self.addr, "udp fragment disagrees on message length");
-            return;
-        }
         // No per-fragment dedup needed: the window rejects duplicate sequences
         // and a fragment index maps to exactly one sequence of its message.
         partial.remaining -= 1;
@@ -1297,6 +1318,16 @@ impl UdpPeer {
     ) -> Result<SendOutcome, ()> {
         if !self.connected {
             if now >= self.hello_due {
+                if let Some(limit) = self.config.panic_after_unanswered_handshake {
+                    self.hello_unanswered +=
+                        now.saturating_sub(self.last_send).min(self.config.max_rto);
+                    assert!(
+                        self.hello_unanswered < limit,
+                        "udp handshake with {} unanswered for {}",
+                        self.addr,
+                        self.hello_unanswered
+                    );
+                }
                 return Ok(self.send_hello(socket, now));
             }
             return Ok(SendOutcome::Done);
@@ -1518,6 +1549,32 @@ mod tests {
     }
 
     #[test]
+    fn a_fragment_that_cannot_complete_strands_no_partial() {
+        let config = cfg();
+        let stride = config.stride();
+        let mut peer =
+            UdpPeer::new("127.0.0.1:1".parse().unwrap(), Token(0), Token(0), 1, &group(config));
+        peer.connected = true;
+        peer.remote_session = Some(7);
+        peer.rx.reset(10);
+        let now = Instant::now();
+        let payload = vec![0; stride];
+        let data = |peer: &mut UdpPeer, seq, len, index| {
+            let header = Header { kind: Kind::Data, session: 7, seq, len, index, send_ts: 0 };
+            peer.on_data(&header, &payload, None, now, &mut |_, _| panic!("delivered"));
+        };
+        // Its first fragment, 9, lies below the ack point. Its sequence is
+        // still taken, or the sender would resend it forever.
+        data(&mut peer, 10, 2 * stride as u32, 1);
+        assert!(peer.rx.partials.is_empty());
+        assert_eq!(peer.rx.ack_next, 11);
+        // Disagrees with the partial of 11 on the length.
+        data(&mut peer, 11, 3 * stride as u32, 0);
+        data(&mut peer, 12, 2 * stride as u32, 1);
+        assert!(peer.rx.accept(12));
+    }
+
+    #[test]
     fn control_replies_reset_only_the_current_session() {
         let mut peer =
             UdpPeer::new("127.0.0.1:1".parse().unwrap(), Token(0), Token(0), 1, &group(cfg()));
@@ -1528,6 +1585,7 @@ mod tests {
         assert_eq!(peer.on_hello_ack(&header, now), Some(false));
         assert!(!peer.needs_reset(&header), "duplicate reply from the same peer");
         assert_eq!(peer.on_hello_ack(&header, now), None);
+        peer.on_data(&Header { kind: Kind::Data, ..header }, &[7], None, now, &mut |_, _| {});
 
         header.session = 3;
         assert!(peer.needs_reset(&header), "listener accepted a retry after losing our peer");
@@ -1539,6 +1597,7 @@ mod tests {
         assert!(peer.needs_reset(&header), "reset naming our session");
 
         peer.mark_disconnected(false, 4, &mut MsgStore::new());
+        assert!(!peer.take_ack_due(), "would ack the old session's sequences under the new one");
         assert!(!peer.needs_reset(&header), "already reconnecting");
         header.kind = Kind::HelloAck;
         assert_eq!(

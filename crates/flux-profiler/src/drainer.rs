@@ -212,6 +212,16 @@ impl EventsData {
         self.alloc.extend(alloc);
     }
 
+    fn reserve(&mut self, additional: usize, has_perf: bool, has_alloc: bool) {
+        self.marks.reserve(additional);
+        if has_perf {
+            self.perf.reserve(additional);
+        }
+        if has_alloc {
+            self.alloc.reserve(additional);
+        }
+    }
+
     fn last_samples(&self) -> (Option<PerfSample>, Option<AllocSample>) {
         (self.perf.last().copied(), self.alloc.last().copied())
     }
@@ -259,6 +269,9 @@ struct ThreadDrainer {
     /// Retained index of the current top-level frame's open, the truncation
     /// point when the frame closes below the short-frame threshold.
     frame_start: usize,
+    /// Set when an overlapping close splits the current top-level frame, so
+    /// short-frame filtering does not drop the reopened tail in isolation.
+    frame_has_overlap: bool,
     unmatched_closes: u64,
     expected_seq: u64,
     /// Loss totals already reported by earlier dumps; a dump reports the
@@ -277,6 +290,7 @@ impl ThreadDrainer {
             events: EventsData::default(),
             open_ids: Vec::new(),
             frame_start: 0,
+            frame_has_overlap: false,
             unmatched_closes: 0,
             expected_seq: 0,
             dumped_loss: Loss::default(),
@@ -312,24 +326,63 @@ impl ThreadDrainer {
                 }
                 self.open_ids.push(id);
                 self.events.push(mark, perf, alloc);
-            } else if let Some(open_id) = self.open_ids.pop() {
-                debug_assert_eq!(open_id, mark.id, "timed close under a non-matching open");
+            } else if self.open_ids.last() == Some(&mark.id) {
+                self.open_ids.pop();
                 self.events.push(mark, perf, alloc);
-                self.filter_short_frame(mark.ts, clocks, min_frame_ns);
+                if self.open_ids.is_empty() {
+                    if min_frame_ns != 0 && !self.frame_has_overlap {
+                        self.drop_short_top_frame(mark.ts, clocks, min_frame_ns);
+                    }
+                    self.frame_has_overlap = false;
+                }
             } else {
-                self.unmatched_closes += 1;
+                self.close_overlapping(mark, perf.as_ref(), alloc.as_ref());
             }
         }
         more
     }
 
-    /// Discard the just-closed frame if it completed the top-level span (the
-    /// stack is empty again) in less than `min_frame_ns`: truncate the
-    /// retained events back to its open.
-    fn filter_short_frame(&mut self, close_ts: u64, clocks: &SocketClocks, min_frame_ns: u64) {
-        if min_frame_ns == 0 || !self.open_ids.is_empty() {
+    /// Out-of-order or unmatched close (the LIFO fast path is handled inline
+    /// in [`poll`](Self::poll)).
+    ///
+    /// FXT duration tracks are strictly LIFO, so an overlapping close unwinds
+    /// the spans opened above it, closes the target, and reopens them at the
+    /// same timestamp and counter sample.
+    #[cold]
+    #[inline(never)]
+    fn close_overlapping(
+        &mut self,
+        mark: Mark,
+        perf: Option<&PerfSample>,
+        alloc: Option<&AllocSample>,
+    ) {
+        let search_len = self.open_ids.len().saturating_sub(1);
+        let Some(pos) = self.open_ids[..search_len].iter().rposition(|&id| id == mark.id) else {
+            self.unmatched_closes += 1;
             return;
+        };
+        let perf = perf.copied();
+        let alloc = alloc.copied();
+        let unwind_count = self.open_ids.len() - pos - 1;
+        self.events.reserve(2 * unwind_count + 1, perf.is_some(), alloc.is_some());
+        for &id in self.open_ids[pos + 1..].iter().rev() {
+            self.events.push(Mark::from_parts(id, mark.ts, false), perf, alloc);
         }
+        self.events.push(mark, perf, alloc);
+        self.open_ids.remove(pos);
+        if pos == 0 {
+            self.frame_start = self.events.marks.len();
+            self.frame_has_overlap = true;
+        }
+        for &id in &self.open_ids[pos..] {
+            self.events.push(Mark::from_parts(id, mark.ts, true), perf, alloc);
+        }
+    }
+
+    /// Discard the just-closed top-level frame if it completed in less than
+    /// `min_frame_ns`: truncate the retained events back to its open.
+    #[cold]
+    fn drop_short_top_frame(&mut self, close_ts: u64, clocks: &SocketClocks, min_frame_ns: u64) {
         let open_ts = self.events.marks[self.frame_start].ts;
         if clocks.resolve_ns(close_ts).saturating_sub(clocks.resolve_ns(open_ts)) < min_frame_ns {
             self.events.truncate(self.frame_start);
@@ -363,6 +416,7 @@ impl ThreadDrainer {
         while let Some(id) = self.open_ids.pop() {
             self.events.push(Mark::from_parts(id, gap_start_ts, false), last_perf, last_alloc);
         }
+        self.frame_has_overlap = false;
         self.events.push(Mark::from_parts(MISSED_ID, gap_start_ts, true), last_perf, last_alloc);
         self.events.push(Mark::from_parts(MISSED_ID, gap_end_ts, false), perf, alloc);
     }

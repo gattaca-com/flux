@@ -7,7 +7,7 @@ use std::{
 
 use flux_network::{
     Network,
-    http::{HttpEvent, HttpNetwork},
+    http::{HttpEvent, HttpNetwork, StreamEnd},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -595,6 +595,8 @@ fn assert_chunked_response_disconnect(response: &'static [u8], max_headers: usiz
         let mut request = [0; 1024];
         let _ = stream.read(&mut request);
         stream.write_all(response).unwrap();
+        // Stays connected, so only the client can end the exchange.
+        let _ = stream.read(&mut request);
     });
     let mut net = Network::default();
     let mut client = HttpNetwork::default().with_max_headers(max_headers);
@@ -617,8 +619,8 @@ fn assert_chunked_response_disconnect(response: &'static [u8], max_headers: usiz
         }
         thread::sleep(Duration::from_millis(1));
     }
-    peer.join().unwrap();
     assert_eq!(disconnected, 1);
+    peer.join().unwrap();
 }
 
 #[test]
@@ -630,6 +632,14 @@ fn client_chunked_malformed_trailers_rejected() {
     assert_chunked_response_disconnect(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nOne: 1\r\nTwo: 2\r\n\r\n",
         1,
+    );
+}
+
+#[test]
+fn client_chunked_bad_chunk_terminator_rejected() {
+    assert_chunked_response_disconnect(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+        64,
     );
 }
 
@@ -721,6 +731,39 @@ fn idle_timeout_disconnects() {
 }
 
 #[test]
+fn stream_idle_timeout_before_response_head() {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut request = [0; 1024];
+        while matches!(stream.read(&mut request), Ok(n) if n > 0) {}
+    });
+    let mut net = Network::default();
+    let mut client =
+        HttpNetwork::default().with_stream_idle_timeout(Duration::from_millis(200).into());
+    let token = client.connect(&mut net, addr);
+    let deadline = Instant::now() + TIMEOUT;
+    let mut requested = false;
+    let mut ended = Vec::new();
+    let mut disconnected = false;
+    while Instant::now() < deadline && !disconnected {
+        poll(&mut net, &mut client, |event| match event {
+            HttpEvent::StreamEnd { reason, .. } => ended.push(reason),
+            HttpEvent::Disconnected { .. } => disconnected = true,
+            _ => {}
+        });
+        if !requested {
+            requested = client.request_stream(&mut net, token, "GET", "/", &[]);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ended, [StreamEnd::Disconnected]);
+    peer.join().unwrap();
+}
+
+#[test]
 fn pending_buffer_cap_disconnects() {
     let addr = unused_addr();
     let mut net = Network::default();
@@ -745,6 +788,65 @@ fn pending_buffer_cap_disconnects() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(closed);
+}
+
+#[test]
+fn chunked_requests_when_enabled() {
+    let addr = unused_addr();
+    let mut net = Network::default();
+    let mut server = HttpNetwork::default().with_max_body_bytes(8).with_chunked_requests();
+    server.listen(&mut net, addr).unwrap();
+    // Split mid-chunk after a whole one, with a plain request pipelined behind.
+    let parts: [&[u8]; 2] = [
+        b"POST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n\x00\n\xff\r\n2;ext=1\r\na",
+        b"b\r\n0\r\nTrailer: t\r\n\r\nPOST /two HTTP/1.1\r\nContent-Length: 3\r\n\r\ntwo",
+    ];
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    client.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let (mut replies, mut sent) = (Vec::new(), 0);
+    // The second part follows once the first has been read and scanned.
+    for polls in 0.. {
+        if Instant::now() >= deadline || replies.len() == 2 {
+            break
+        }
+        if sent < parts.len() && polls >= sent * 20 {
+            client.write_all(parts[sent]).unwrap();
+            sent += 1;
+        }
+        let mut pending = Vec::new();
+        poll(&mut net, &mut server, |event| {
+            if let HttpEvent::Request { token, request } = event {
+                pending.push((token, request.path.to_owned(), request.body.to_vec()));
+            }
+        });
+        for (token, path, body) in pending {
+            assert!(server.respond(&mut net, token, 200, &[], &body));
+            replies.push((path, body));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(replies, [
+        ("/one".to_owned(), b"\x00\n\xffab".to_vec()),
+        ("/two".to_owned(), b"two".to_vec())
+    ]);
+
+    for (request, status) in [
+        (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".as_slice(), 400),
+        (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX".as_slice(), 400),
+        (b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n".as_slice(), 413),
+        (b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(), 501),
+    ] {
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.set_nonblocking(true).unwrap();
+        client.write_all(request).unwrap();
+        let mut received = Vec::new();
+        while Instant::now() < deadline && !read_available(&mut client, &mut received) {
+            poll(&mut net, &mut server, |_| {});
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(std::str::from_utf8(&received).unwrap().starts_with(&format!("HTTP/1.1 {status}")));
+    }
 }
 
 #[test]
@@ -922,6 +1024,76 @@ fn close_removes_listeners_too() {
     // The address is free again for a fresh layer.
     let mut again = HttpNetwork::default();
     again.listen(&mut net, addr).unwrap();
+}
+
+#[test]
+fn shutdown_answers_open_requests() {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut net = Network::default();
+    // Small buffers keep most of a response queued, as in
+    // `connection_close_large_body`.
+    let mut server = HttpNetwork::default().with_socket_buf_size(1024);
+    server.listen_on(&mut net, listener).unwrap();
+    let body = vec![7; 1024 * 1024];
+    let answer = |net: &mut Network, server: &mut HttpNetwork| {
+        let mut replies = Vec::new();
+        poll(net, server, |event| {
+            if let HttpEvent::Request { token, .. } = event {
+                replies.push(token);
+            }
+        });
+        for &token in &replies {
+            assert!(server.respond(net, token, 200, &[], &body));
+        }
+        replies.len()
+    };
+    let deadline = Instant::now() + TIMEOUT;
+
+    // Answered and idle, its response still queued: closed by the shutdown
+    // once the response is out.
+    let mut answered = std::net::TcpStream::connect(addr).unwrap();
+    answered.set_nonblocking(true).unwrap();
+    answered.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    while Instant::now() < deadline && answer(&mut net, &mut server) == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Not answered yet: kept open for its first request.
+    let mut fresh = std::net::TcpStream::connect(addr).unwrap();
+    fresh.set_nonblocking(true).unwrap();
+    while Instant::now() < deadline && server.accepted() < 2 {
+        answer(&mut net, &mut server);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(server.accepted(), 2);
+
+    server.shutdown(&mut net);
+    assert!(std::net::TcpStream::connect(addr).is_err(), "refused once the listener is gone");
+    let mut bytes = Vec::new();
+    let mut closed = false;
+    while Instant::now() < deadline && !closed {
+        answer(&mut net, &mut server);
+        closed = read_available(&mut answered, &mut bytes);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(closed);
+    assert_eq!(response_len(&bytes), Some(bytes.len()), "the whole response, then the close");
+    assert_eq!(server.accepted(), 1);
+
+    fresh.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut bytes = Vec::new();
+    let mut closed = false;
+    while Instant::now() < deadline && (!closed || server.accepted() != 0) {
+        answer(&mut net, &mut server);
+        closed |= read_available(&mut fresh, &mut bytes);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let head = bytes.windows(4).position(|b| b == b"\r\n\r\n").expect("a response head");
+    let head = std::str::from_utf8(&bytes[..head]).unwrap();
+    assert!(head.contains("Connection: close"), "{head}");
+    assert_eq!(response_len(&bytes), Some(bytes.len()));
+    assert!(closed);
+    assert_eq!(server.accepted(), 0);
 }
 
 #[test]

@@ -24,7 +24,7 @@ const INITIAL_CONNECTION_CAPACITY: usize = 8;
 const INITIAL_LISTENER_CAPACITY: usize = 2;
 const INITIAL_RX_BUFFER_SIZE: usize = 32 * 1024;
 const INITIAL_SEND_BUFFER_SIZE: usize = 32 * 1024;
-const BACKLOG_WARNING_INTERVAL_SECS: u64 = 10;
+const WARNING_INTERVAL_SECS: u64 = 10;
 
 pub const DEFAULT_TCP_USER_TIMEOUT_MS: u32 = 10_000;
 const DEFAULT_TCP_KEEPALIVE_IDLE_SECS: libc::c_int = 5;
@@ -83,9 +83,8 @@ pub(crate) fn frame_send_ts(header: &[u8]) -> Nanos {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn set_user_timeout(stream: &mio::net::TcpStream, timeout_ms: u32) {
-    use std::os::fd::AsRawFd;
-    let fd = stream.as_raw_fd();
+pub(crate) fn set_user_timeout(socket: &impl AsRawFd, timeout_ms: u32) {
+    let fd = socket.as_raw_fd();
     unsafe {
         libc::setsockopt(
             fd,
@@ -97,18 +96,16 @@ pub(crate) fn set_user_timeout(stream: &mio::net::TcpStream, timeout_ms: u32) {
     }
 }
 
-/// Set `TCP_USER_TIMEOUT` on a mio `TcpStream`. Stub for non-Linux platforms.
+/// Set `TCP_USER_TIMEOUT` on a socket. Stub for non-Linux platforms.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn set_user_timeout(_stream: &mio::net::TcpStream, _timeout_ms: u32) {
+pub(crate) fn set_user_timeout(_socket: &impl AsRawFd, _timeout_ms: u32) {
     // TCP_USER_TIMEOUT is not supported on non-Linux platforms.
 }
 
 /// Enable TCP keepalive with short failure detection for silent connections.
 #[cfg(target_os = "linux")]
-pub(crate) fn set_keepalive(stream: &mio::net::TcpStream) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let fd = stream.as_raw_fd();
+pub(crate) fn set_keepalive(socket: &impl AsRawFd) -> io::Result<()> {
+    let fd = socket.as_raw_fd();
     for (level, option, value) in [
         (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
         (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, DEFAULT_TCP_KEEPALIVE_IDLE_SECS),
@@ -132,13 +129,78 @@ pub(crate) fn set_keepalive(stream: &mio::net::TcpStream) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn set_keepalive(_stream: &mio::net::TcpStream) -> io::Result<()> {
+pub(crate) fn set_keepalive(_socket: &impl AsRawFd) -> io::Result<()> {
     Ok(())
+}
+
+/// Linux's `TCP_CA_NAME_MAX` (16 bytes including the trailing NUL).
+#[cfg(target_os = "linux")]
+const TCP_CA_NAME_MAX: usize = 16;
+
+#[cfg(target_os = "linux")]
+fn set_socket_tcp_congestion(socket: &impl AsRawFd, algo: &str) -> io::Result<()> {
+    if algo.is_empty() || algo.len() >= TCP_CA_NAME_MAX || algo.bytes().any(|b| b == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TCP congestion control name",
+        ));
+    }
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            algo.as_ptr().cast::<libc::c_void>(),
+            algo.len() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_socket_tcp_congestion(_socket: &impl AsRawFd, _algo: &str) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "TCP_CONGESTION is only supported on Linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn get_socket_tcp_congestion(socket: &impl AsRawFd) -> io::Result<String> {
+    let mut buf = [0u8; TCP_CA_NAME_MAX];
+    let mut len = buf.len() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONGESTION,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slice = &buf[..usize::min(len as usize, buf.len())];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8(slice[..end].to_vec())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn get_socket_tcp_congestion(_socket: &impl AsRawFd) -> io::Result<String> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "TCP_CONGESTION is only supported on Linux"))
 }
 
 struct Listener {
     token: Token,
     socket: TcpListener,
+    /// Stopped at `max_accepts_per_poll` with connections still queued.
+    /// Readiness is edge-triggered, so no new event announces them.
+    accept_deferred: bool,
+    /// Connections accepted since this poll's `pre_poll`, across its
+    /// `pre_poll` and readiness phases.
+    accepts_this_poll: usize,
     #[cfg(feature = "tls")]
     tls: Option<std::sync::Arc<crate::tls::ServerConfig>>,
 }
@@ -156,9 +218,9 @@ enum ConnectionState {
     Connected(FramedStream),
 }
 
-struct Connection {
+pub(crate) struct Connection {
     token: Token,
-    peer_addr: SocketAddr,
+    pub(crate) peer_addr: SocketAddr,
     /// Source address every dial of this outbound connection binds first.
     local_ip: Option<IpAddr>,
     kind: ConnectionKind,
@@ -225,6 +287,35 @@ pub(crate) struct TcpManager {
     pending_disconnects: Vec<PendingDisconnect>,
     send_buffer: Vec<u8>,
     tls_buffer: Vec<u8>,
+    /// See [`crate::NetworkCore::set_max_read_bytes_per_poll`].
+    pub(crate) max_read_bytes_per_poll: usize,
+    /// See [`crate::NetworkCore::set_max_recv_frame_size`].
+    pub(crate) max_recv_frame_size: usize,
+    accept_limit: AcceptLimit,
+}
+
+/// [`crate::NetworkCore::set_max_connections`] and
+/// [`crate::NetworkCore::set_max_connections_per_ip`]: accepted connections
+/// open now, and those refused since the last warning.
+struct AcceptLimit {
+    max: usize,
+    active: usize,
+    refused: usize,
+    max_per_ip: usize,
+    /// Open accepted connections per [`peer_key`], absent at zero.
+    per_ip: FxHashMap<IpAddr, usize>,
+    refused_per_ip: usize,
+    warnings: Repeater,
+}
+
+/// The address a peer's connections count against: an IPv4-mapped IPv6
+/// address as IPv4, other IPv6 addresses by their /64, which one host
+/// usually holds whole.
+fn peer_key(addr: SocketAddr) -> IpAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & !u128::from(u64::MAX)).into()),
+        ip @ IpAddr::V4(_) => ip,
+    }
 }
 
 impl TcpManager {
@@ -247,6 +338,7 @@ impl TcpManager {
                 "on_connect_msg exceeds max_frame_size"
             );
         }
+        assert!(config.max_accepts_per_poll != Some(0), "max_accepts_per_poll must be nonzero");
         if let Some(max) = config.max_backlog_bytes {
             assert!(max > 0, "max_backlog_bytes must be nonzero");
             if let Some(warn) = config.backlog_warn_bytes {
@@ -262,6 +354,7 @@ impl TcpManager {
             "replay requires framed TCP"
         );
         let reconnector = Repeater::every(config.reconnect_interval);
+        let max_recv_frame_size = config.max_frame_size;
         Self {
             config,
             group,
@@ -275,6 +368,17 @@ impl TcpManager {
             pending_disconnects: Vec::with_capacity(INITIAL_CONNECTION_CAPACITY),
             send_buffer: Vec::with_capacity(INITIAL_SEND_BUFFER_SIZE),
             tls_buffer: Vec::new(),
+            max_read_bytes_per_poll: usize::MAX,
+            max_recv_frame_size,
+            accept_limit: AcceptLimit {
+                max: usize::MAX,
+                active: 0,
+                refused: 0,
+                max_per_ip: usize::MAX,
+                per_ip: FxHashMap::default(),
+                refused_per_ip: 0,
+                warnings: Repeater::every(Duration::from_secs(WARNING_INTERVAL_SECS)),
+            },
         }
     }
 
@@ -298,12 +402,33 @@ impl TcpManager {
         &mut self,
         registry: &Registry,
         tokens: &mut Tokens,
+        dcache: Option<&DCache>,
         handler: &mut F,
     ) -> bool
     where
         F: for<'a> FnMut(Event<RxPayload<'a>>),
     {
-        let work = self.drain_pending_disconnects(handler);
+        let mut work = self.drain_pending_disconnects(handler);
+        let limit = &mut self.accept_limit;
+        if (limit.refused != 0 || limit.refused_per_ip != 0) && limit.warnings.fired() {
+            let refused = std::mem::take(&mut limit.refused);
+            let refused_per_ip = std::mem::take(&mut limit.refused_per_ip);
+            warn!(
+                group = self.config.name,
+                max_connections = limit.max,
+                refused,
+                max_connections_per_ip = limit.max_per_ip,
+                refused_per_ip,
+                "tcp connection limit reached",
+            );
+        }
+        for index in 0..self.listeners.len() {
+            self.listeners[index].accepts_this_poll = 0;
+            if self.listeners[index].accept_deferred {
+                work = true;
+                self.accept_connections(registry, index, tokens, dcache, handler);
+            }
+        }
         if !self.connections.is_empty() {
             self.maybe_reconnect(registry, tokens);
             if let Some((max, timeout)) = self.config.max_backlog_frames {
@@ -311,6 +436,10 @@ impl TcpManager {
             }
         }
         work
+    }
+
+    pub(crate) fn has_deferred_accepts(&self) -> bool {
+        self.listeners.iter().any(|listener| listener.accept_deferred)
     }
 
     pub(crate) fn post_poll<F>(&mut self, handler: &mut F) -> bool
@@ -348,19 +477,60 @@ impl TcpManager {
         self.by_token.get(&token).copied()
     }
 
+    pub(crate) fn set_max_connections(&mut self, max: usize) {
+        self.accept_limit.max = max;
+    }
+
+    pub(crate) fn set_max_connections_per_ip(&mut self, max: usize) {
+        self.accept_limit.max_per_ip = max;
+    }
+
     fn push_connection(&mut self, connection: Connection) -> usize {
+        if connection.kind == ConnectionKind::Accepted {
+            self.accept_limit.active += 1;
+            *self.accept_limit.per_ip.entry(peer_key(connection.peer_addr)).or_default() += 1;
+        }
         let index = self.connections.len();
         self.by_token.insert(connection.token, index);
         self.connections.push(connection);
         index
     }
 
-    fn swap_remove_connection(&mut self, index: usize) {
+    fn swap_remove_connection(&mut self, index: usize) -> Connection {
         let removed = self.connections.swap_remove(index);
+        if removed.kind == ConnectionKind::Accepted {
+            self.accept_limit.active -= 1;
+            let key = peer_key(removed.peer_addr);
+            if let Some(open) = self.accept_limit.per_ip.get_mut(&key) {
+                *open -= 1;
+                if *open == 0 {
+                    self.accept_limit.per_ip.remove(&key);
+                }
+            }
+        }
         self.by_token.remove(&removed.token);
         if let Some(moved) = self.connections.get(index) {
             self.by_token.insert(moved.token, index);
         }
+        removed
+    }
+
+    /// Takes out a connection without closing it or reporting a disconnect.
+    pub(crate) fn release(&mut self, token: Token) -> Option<Connection> {
+        let index = self.index_of(token)?;
+        Some(self.swap_remove_connection(index))
+    }
+
+    /// Takes in a connection another group released.
+    pub(crate) fn adopt(&mut self, mut connection: Connection) {
+        connection.timers = NetworkTimers::new(
+            self.config.telemetry,
+            self.config.name,
+            connection.token,
+            connection.peer_addr,
+            self.config.framing,
+        );
+        self.push_connection(connection);
     }
 
     pub(crate) fn pause_broadcast(&mut self, token: Token) {
@@ -382,11 +552,14 @@ impl TcpManager {
     pub(crate) fn listen(
         &mut self,
         registry: &Registry,
-        addr: SocketAddr,
+        at: ListenAt,
         tokens: &mut Tokens,
     ) -> io::Result<Token> {
         let group = self.group;
-        let mut socket = bind_listener(addr, self.config.socket_buf_size, self.config.reuse_port)?;
+        let mut socket = match at {
+            ListenAt::Addr(addr) => bind_listener(addr, &self.config)?,
+            ListenAt::Socket(listener) => adopt_listener(listener, &self.config)?,
+        };
         let token = tokens.allocate(group);
         if let Err(err) = registry.register(&mut socket, token, Interest::READABLE) {
             tokens.retire(token);
@@ -395,6 +568,8 @@ impl TcpManager {
         self.listeners.push(Listener {
             token,
             socket,
+            accept_deferred: false,
+            accepts_this_poll: 0,
             #[cfg(feature = "tls")]
             tls: None,
         });
@@ -405,7 +580,7 @@ impl TcpManager {
     pub(crate) fn listen_tls(
         &mut self,
         registry: &Registry,
-        addr: SocketAddr,
+        at: ListenAt,
         tokens: &mut Tokens,
         config: std::sync::Arc<crate::tls::ServerConfig>,
     ) -> io::Result<Token> {
@@ -418,9 +593,30 @@ impl TcpManager {
                 "TLS listeners need no early data, no connect message and byte backlog limits",
             ));
         }
-        let token = self.listen(registry, addr, tokens)?;
+        let token = self.listen(registry, at, tokens)?;
         self.listeners.last_mut().unwrap().tls = Some(config);
         Ok(token)
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn set_tls_config(
+        &mut self,
+        token: Token,
+        config: std::sync::Arc<crate::tls::ServerConfig>,
+    ) -> io::Result<()> {
+        if config.max_early_data_size != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS listeners need no early data",
+            ));
+        }
+        let Some(tls) =
+            self.listeners.iter_mut().find(|l| l.token == token).and_then(|l| l.tls.as_mut())
+        else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a TLS listener"));
+        };
+        *tls = config;
+        Ok(())
     }
 
     /// Queued wire bytes, or `None` if `token` cannot take writes yet.
@@ -430,6 +626,27 @@ impl TcpManager {
             ConnectionState::Connected(stream) => Some(stream.send_queue.len()),
             _ => None,
         }
+    }
+
+    fn socket_of(&self, token: Token) -> io::Result<&mio::net::TcpStream> {
+        let index = self
+            .index_of(token)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown TCP connection"))?;
+        match &self.connections[index].state {
+            ConnectionState::Connected(stream) => Ok(&stream.socket),
+            ConnectionState::Connecting(socket) => Ok(socket),
+            ConnectionState::Disconnected => {
+                Err(io::Error::new(io::ErrorKind::NotConnected, "TCP connection is disconnected"))
+            }
+        }
+    }
+
+    pub(crate) fn set_tcp_congestion(&self, token: Token, algo: &str) -> io::Result<()> {
+        set_socket_tcp_congestion(self.socket_of(token)?, algo)
+    }
+
+    pub(crate) fn tcp_congestion(&self, token: Token) -> io::Result<String> {
+        get_socket_tcp_congestion(self.socket_of(token)?)
     }
 
     pub(crate) fn connect(
@@ -509,7 +726,7 @@ impl TcpManager {
             return false;
         }
         let peer_addr = self.connections[index].peer_addr;
-        warn!(%peer_addr, ?timeout, "tls handshake timed out");
+        warn!(%peer_addr, %timeout, "tls handshake timed out");
         let accepted = self.connections[index].kind == ConnectionKind::Accepted;
         let notify = self.connections[index].announced();
         self.disconnect_index(registry, index, notify, tokens);
@@ -614,10 +831,8 @@ impl TcpManager {
             return false;
         }
 
-        let mut stream = FramedStream::new(socket, token, peer_addr, config, dcache.is_some());
-        if is_tls {
-            stream.send_queue.framed = false;
-        }
+        let mut stream =
+            FramedStream::new(socket, token, peer_addr, config, dcache.is_some(), is_tls);
         // A replayed frame always restarts at its header, whatever a failed
         // drain left `head` at; done before the dedupe below reads the queue.
         self.connections[index].backlog.rewind_to_frame();
@@ -693,7 +908,13 @@ impl TcpManager {
         F: for<'a> FnMut(Event<RxPayload<'a>>),
     {
         let group = self.group;
+        let max_accepts = self.config.max_accepts_per_poll.unwrap_or(usize::MAX);
+        self.listeners[listener_index].accept_deferred = false;
         loop {
+            if self.listeners[listener_index].accepts_this_poll == max_accepts {
+                self.listeners[listener_index].accept_deferred = true;
+                return;
+            }
             let accepted = self.listeners[listener_index].socket.accept();
             let (mut socket, peer_addr) = match accepted {
                 Ok(accepted) => accepted,
@@ -703,6 +924,16 @@ impl TcpManager {
                     break;
                 }
             };
+            self.listeners[listener_index].accepts_this_poll += 1;
+            let limit = &mut self.accept_limit;
+            if limit.max <= limit.active {
+                limit.refused += 1;
+                continue;
+            }
+            if limit.max_per_ip <= limit.per_ip.get(&peer_key(peer_addr)).copied().unwrap_or(0) {
+                limit.refused_per_ip += 1;
+                continue;
+            }
             #[cfg(feature = "tls")]
             let tls = match &self.listeners[listener_index].tls {
                 Some(config) => match Session::accept(config.clone()) {
@@ -719,25 +950,13 @@ impl TcpManager {
             let tls = None;
             let (token, stream, timers, group_name) = {
                 let config = &self.config;
-                if let Some(size) = config.socket_buf_size {
-                    set_socket_buf_size(&socket, size);
-                }
-                if config.nodelay &&
-                    let Err(err) = socket.set_nodelay(true)
-                {
-                    warn!(?err, %peer_addr, "couldn't set nodelay on accepted tcp stream");
+                // Any peer can connect, so running out refuses one instead of
+                // panicking.
+                let Some(token) = tokens.try_allocate(group) else {
+                    warn!(%peer_addr, "network token range exhausted, connection refused");
                     let _ = socket.shutdown(Shutdown::Both);
                     continue;
-                }
-                if config.keepalive &&
-                    let Err(err) = set_keepalive(&socket)
-                {
-                    warn!(?err, %peer_addr, "couldn't set keepalive on accepted tcp stream");
-                    let _ = socket.shutdown(Shutdown::Both);
-                    continue;
-                }
-                set_user_timeout(&socket, config.user_timeout_ms);
-                let token = tokens.allocate(group);
+                };
                 if let Err(err) = registry.register(&mut socket, token, Interest::READABLE) {
                     warn!(?err, %peer_addr, "couldn't register accepted tcp stream");
                     let _ = socket.shutdown(Shutdown::Both);
@@ -752,8 +971,9 @@ impl TcpManager {
                     peer_addr,
                     config.framing,
                 );
+                let is_tls = tls.is_some();
                 let mut stream =
-                    FramedStream::new(socket, token, peer_addr, config, dcache.is_some());
+                    FramedStream::new(socket, token, peer_addr, config, dcache.is_some(), is_tls);
                 if let Some(message) = config.on_connect_msg.as_deref() {
                     let header = (config.framing == Framing::LengthPrefixed).then(|| {
                         let mut header = [0; FRAME_HEADER_SIZE];
@@ -819,7 +1039,8 @@ impl TcpManager {
 
         let group = self.group;
         let peer_addr = self.connections[index].peer_addr;
-        let config = &self.config;
+        let (config, max_read, max_frame) =
+            (&self.config, self.max_read_bytes_per_poll, self.max_recv_frame_size);
         let (state, queue_empty) = {
             let connection = &mut self.connections[index];
             let ConnectionState::Connected(stream) = &mut connection.state else { unreachable!() };
@@ -827,6 +1048,8 @@ impl TcpManager {
                 registry,
                 event,
                 config,
+                max_read,
+                max_frame,
                 &mut connection.timers,
                 &mut connection.tls,
                 dcache,
@@ -1325,14 +1548,16 @@ impl TcpManager {
     }
 }
 
-fn bind_listener(
-    addr: SocketAddr,
-    socket_buf_size: Option<usize>,
-    reuse_port: bool,
-) -> io::Result<TcpListener> {
-    if socket_buf_size.is_none() && !reuse_port {
-        return TcpListener::bind(addr);
-    }
+/// Where a listener's socket comes from.
+pub(crate) enum ListenAt {
+    /// A new socket bound to the address.
+    Addr(SocketAddr),
+    /// A socket already bound and listening, such as one a service manager
+    /// kept across a restart.
+    Socket(std::net::TcpListener),
+}
+
+fn bind_listener(addr: SocketAddr, config: &TcpGroupConfig) -> io::Result<TcpListener> {
     let domain = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
     let fd = unsafe {
         libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0)
@@ -1354,7 +1579,7 @@ fn bind_listener(
     {
         return Err(io::Error::last_os_error());
     }
-    if reuse_port {
+    if config.reuse_port {
         if unsafe {
             libc::setsockopt(
                 listener.as_raw_fd(),
@@ -1368,10 +1593,7 @@ fn bind_listener(
             return Err(io::Error::last_os_error());
         }
     }
-    // Accepted sockets inherit the receive window negotiated before accept().
-    if let Some(size) = socket_buf_size {
-        set_socket_buf_size(&listener, size);
-    }
+    configure_listener(&listener, config)?;
     let (storage, len) = sockaddr(addr);
     if unsafe { libc::bind(fd, ptr::from_ref(&storage).cast(), len) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1381,6 +1603,49 @@ fn bind_listener(
         return Err(io::Error::last_os_error());
     }
     Ok(TcpListener::from_std(listener))
+}
+
+/// Takes over a socket that is already bound and listening. It gets the
+/// group's options and backlog as from `bind_listener`, except
+/// `SO_REUSEPORT`, which only takes effect before bind.
+fn adopt_listener(
+    listener: std::net::TcpListener,
+    config: &TcpGroupConfig,
+) -> io::Result<TcpListener> {
+    listener.set_nonblocking(true)?;
+    configure_listener(&listener, config)?;
+    // Linux applies a repeated listen() to the backlog of a listening socket.
+    if unsafe { libc::listen(listener.as_raw_fd(), -1) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(TcpListener::from_std(listener))
+}
+
+fn configure_listener(listener: &std::net::TcpListener, config: &TcpGroupConfig) -> io::Result<()> {
+    // Accepted sockets inherit these options, and the receive window
+    // negotiated before accept(), so they are set once here, not per accept.
+    if let Some(size) = config.socket_buf_size {
+        set_socket_buf_size(listener, size);
+    }
+    let enable: libc::c_int = 1;
+    if config.nodelay &&
+        unsafe {
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                ptr::from_ref(&enable).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if config.keepalive {
+        set_keepalive(listener)?;
+    }
+    set_user_timeout(listener, config.user_timeout_ms);
+    Ok(())
 }
 
 /// Starts a nonblocking connect to `peer_addr` from `local_ip` and an
@@ -1512,9 +1777,10 @@ impl RxBuffer {
         }
     }
 
-    /// Makes room for a `frame_len`-byte frame from `head`, and for at least
-    /// one byte to read into: an empty read buffer returns `Ok(0)`, which
-    /// reads as a closed peer.
+    /// Makes room toward a `frame_len`-byte frame from `head`, and for at
+    /// least one byte to read into: an empty read buffer returns `Ok(0)`,
+    /// which reads as a closed peer. The header's length is the peer's claim,
+    /// so the buffer only doubles once full, growing with bytes that arrived.
     #[inline]
     fn make_room(&mut self, frame_len: usize) {
         if self.head == self.tail {
@@ -1529,8 +1795,9 @@ impl RxBuffer {
             self.tail -= self.head;
             self.head = 0;
         }
-        if self.bytes.len() < frame_len || self.tail == self.bytes.len() {
-            self.bytes.resize(frame_len.max(INITIAL_RX_BUFFER_SIZE).max(self.tail + 1), 0);
+        if self.tail == self.bytes.len() {
+            let len = frame_len.min(2 * self.bytes.len()).max(INITIAL_RX_BUFFER_SIZE);
+            self.bytes.resize(len.max(self.tail + 1), 0);
         }
     }
 }
@@ -1700,7 +1967,7 @@ impl ByteQueue {
         }
         if self
             .last_warning
-            .is_some_and(|last| last.elapsed() < Duration::from_secs(BACKLOG_WARNING_INTERVAL_SECS))
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(WARNING_INTERVAL_SECS))
         {
             return;
         }
@@ -1734,36 +2001,23 @@ impl FramedStream {
         peer_addr: SocketAddr,
         config: &TcpGroupConfig,
         dcache: bool,
+        tls: bool,
     ) -> Self {
-        // Allocated here so the read path only allocates for an oversized
-        // frame. Raw reads at most `max_frame_size` at a time.
+        // Receive buffers are allocated by the first read, so connections that
+        // never send cost no buffer.
         let direct = dcache || config.aligned_payloads;
-        let rx_len = match config.framing {
-            Framing::Raw => INITIAL_RX_BUFFER_SIZE.min(config.max_frame_size),
-            Framing::LengthPrefixed => INITIAL_RX_BUFFER_SIZE,
-        };
         Self {
             socket,
             token,
             peer_addr,
-            rx_buffer: RxBuffer {
-                bytes: if direct { Vec::new() } else { vec![0; rx_len] },
-                head: 0,
-                tail: 0,
-            },
+            rx_buffer: RxBuffer { bytes: Vec::new(), head: 0, tail: 0 },
             send_queue: ByteQueue {
-                framed: config.framing == Framing::LengthPrefixed,
+                // Under TLS the queue holds records, not frames.
+                framed: config.framing == Framing::LengthPrefixed && !tls,
                 ..ByteQueue::default()
             },
             writable_armed: false,
-            direct_rx: direct.then(|| DirectRx {
-                words: if dcache {
-                    Vec::new()
-                } else {
-                    vec![0; INITIAL_RX_BUFFER_SIZE.min(config.max_frame_size).div_ceil(8)]
-                },
-                ..DirectRx::default()
-            }),
+            direct_rx: direct.then(DirectRx::default),
         }
     }
 
@@ -1773,6 +2027,8 @@ impl FramedStream {
         registry: &Registry,
         event: &MioEvent,
         config: &TcpGroupConfig,
+        max_read: usize,
+        max_frame: usize,
         timers: &mut Option<NetworkTimers>,
         tls: &mut Option<Box<Session>>,
         dcache: Option<&DCache>,
@@ -1781,10 +2037,22 @@ impl FramedStream {
     where
         F: for<'a> FnMut(Option<RxPayload<'a>>, Nanos),
     {
+        // A raw read past the budget leaves the rest, and any close, to the next poll.
+        let mut deferred = false;
         if event.is_readable() {
             if config.framing == Framing::Raw {
+                // An empty buffer reads as a closed peer. Raw reads at most
+                // `max_frame` at a time.
+                if self.rx_buffer.bytes.is_empty() {
+                    self.rx_buffer
+                        .bytes
+                        .resize(INITIAL_RX_BUFFER_SIZE.min(config.max_frame_size), 0);
+                }
+                let chunk = self.rx_buffer.bytes.len().min(max_frame);
+                let mut budget = max_read;
                 loop {
-                    match read_plaintext(&mut self.socket, tls, &mut self.rx_buffer.bytes) {
+                    match read_plaintext(&mut self.socket, tls, &mut self.rx_buffer.bytes[..chunk])
+                    {
                         Ok(0) => return StreamState::Disconnected,
                         Ok(read) => {
                             if tls.is_some() &&
@@ -1797,6 +2065,11 @@ impl FramedStream {
                                 Some(RxPayload::Raw(&self.rx_buffer.bytes[..read])),
                                 Nanos::now(),
                             );
+                            budget = budget.saturating_sub(read);
+                            if budget == 0 && self.defer_read(registry, event, tls.as_deref()) {
+                                deferred = true;
+                                break;
+                            }
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) => {
@@ -1811,7 +2084,7 @@ impl FramedStream {
                         &mut self.socket,
                         tls,
                         dcache,
-                        config.max_frame_size,
+                        max_frame,
                     ) {
                         Ok(Some((dref, ts))) => {
                             if tls.is_some() &&
@@ -1854,7 +2127,7 @@ impl FramedStream {
                 loop {
                     // Drain buffered frames before reading again. A read can
                     // finish TLS, which must be announced before its plaintext.
-                    let frame_len = match self.rx_buffer.next_frame(config.max_frame_size) {
+                    let frame_len = match self.rx_buffer.next_frame(max_frame) {
                         NextFrame::Ready { start, length, send_ts } => {
                             if let Some(timers) = timers {
                                 if let Some(latency) = &mut timers.latency {
@@ -1871,7 +2144,7 @@ impl FramedStream {
                             warn!(
                                 %self.peer_addr,
                                 payload_len = length,
-                                max_frame_size = config.max_frame_size,
+                                max_frame_size = max_frame,
                                 "tcp frame exceeds configured maximum"
                             );
                             return StreamState::Disconnected;
@@ -1918,7 +2191,7 @@ impl FramedStream {
         if event.is_writable() && self.drain_queue(registry, config) == StreamState::Disconnected {
             return StreamState::Disconnected;
         }
-        if event.is_error() || event.is_read_closed() || event.is_write_closed() {
+        if event.is_error() || !deferred && (event.is_read_closed() || event.is_write_closed()) {
             return StreamState::Disconnected;
         }
         StreamState::Alive
@@ -2115,6 +2388,21 @@ impl FramedStream {
         StreamState::Alive
     }
 
+    /// Re-arms the edge-triggered socket so the next poll reads the rest, and
+    /// sees a pending close again; a failed socket, or TLS holding plaintext,
+    /// is read out now.
+    fn defer_read(&mut self, registry: &Registry, event: &MioEvent, tls: Option<&Session>) -> bool {
+        if event.is_error() || tls.is_some_and(Session::has_plain) {
+            return false;
+        }
+        let interest = if self.writable_armed {
+            Interest::READABLE | Interest::WRITABLE
+        } else {
+            Interest::READABLE
+        };
+        registry.reregister(&mut self.socket, self.token, interest).is_ok()
+    }
+
     fn arm_writable(&mut self, registry: &Registry) -> StreamState {
         if self.writable_armed {
             return StreamState::Alive;
@@ -2148,8 +2436,8 @@ mod tests {
     use mio::{Poll, Token};
 
     use super::{
-        ByteQueue, FRAME_HEADER_SIZE, FramedStream, StreamState, TcpGroupConfig,
-        set_socket_buf_size, write_frame_header,
+        ByteQueue, DirectRx, FRAME_HEADER_SIZE, FramedStream, NextFrame, RxBuffer, StreamState,
+        TcpGroupConfig, set_socket_buf_size, write_frame_header,
     };
 
     #[test]
@@ -2264,7 +2552,7 @@ mod tests {
             max_frame_size: 1024,
             ..Default::default()
         };
-        let mut stream = FramedStream::new(socket, Token(0), peer_addr, &config, false);
+        let mut stream = FramedStream::new(socket, Token(0), peer_addr, &config, false, false);
         let fill = [0; 4096];
         loop {
             match stream.socket.write(&fill) {
@@ -2291,6 +2579,33 @@ mod tests {
         );
         assert_eq!(stream.send_queue.len(), 8);
     }
+
+    /// A header alone does not size the receive buffers to the length it
+    /// declares.
+    #[test]
+    fn receive_buffers_do_not_trust_the_declared_length() {
+        const MAX: usize = 64 * 1024 * 1024;
+        let mut header = [0; FRAME_HEADER_SIZE];
+        write_frame_header(&mut header, MAX, Nanos::ZERO);
+
+        let mut rx = RxBuffer { bytes: Vec::new(), head: 0, tail: 0 };
+        rx.make_room(FRAME_HEADER_SIZE);
+        rx.bytes[..FRAME_HEADER_SIZE].copy_from_slice(&header);
+        rx.tail = FRAME_HEADER_SIZE;
+        let NextFrame::Incomplete { frame_len } = rx.next_frame(MAX) else { unreachable!() };
+        rx.make_room(frame_len);
+        assert!(rx.bytes.len() < MAX, "buffered: {} bytes", rx.bytes.len());
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut peer = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut socket = mio::net::TcpStream::from_std(socket);
+        peer.write_all(&header).unwrap();
+        let mut direct = DirectRx::default();
+        assert!(direct.read(&mut socket, &mut None, None, MAX).unwrap().is_none());
+        assert!(direct.words.len() * 8 < MAX, "direct: {} bytes", direct.words.len() * 8);
+    }
 }
 
 #[derive(Default)]
@@ -2315,10 +2630,18 @@ impl DirectRx {
                         .write_into(*dref, *offset, |bytes| read_plaintext(socket, tls, bytes))
                         .map_err(|err| io::Error::other(format!("dcache write: {err}")))?
                 } else {
+                    // Grows only once filled, so the peer's declared length
+                    // never sizes the buffer ahead of its bytes. A frame that
+                    // fits never fills it.
+                    if *offset == self.words.len() * 8 {
+                        let size = dref.len.min(2 * *offset).max(INITIAL_RX_BUFFER_SIZE.min(max));
+                        self.words.resize(size.div_ceil(8), 0);
+                    }
+                    let end = dref.len.min(self.words.len() * 8);
                     read_plaintext(
                         socket,
                         tls,
-                        &mut byte_stable::words_as_bytes_mut(&mut self.words)[*offset..dref.len],
+                        &mut byte_stable::words_as_bytes_mut(&mut self.words)[*offset..end],
                     )
                 };
                 match result {
@@ -2359,9 +2682,6 @@ impl DirectRx {
                             .reserve(len)
                             .map_err(|err| io::Error::other(format!("dcache reserve: {err}")))?
                     } else {
-                        if self.words.len() < len.div_ceil(8) {
-                            self.words.resize(len.div_ceil(8), 0);
-                        }
                         DCacheRef { offset: 0, len }
                     };
                     self.payload = Some((dref, 0, frame_send_ts(&self.header)));

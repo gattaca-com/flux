@@ -8,6 +8,7 @@ use flux_utils::DCacheError;
 use signal_hook::consts::SIGINT;
 
 use crate::{
+    communication::queue::StartPosition,
     spine::{
         DCacheRead, FluxSpine, SpineConsumer, SpineDCacheConsumer, SpineProducer,
         SpineProducerWithDCache, SpineProducers,
@@ -135,8 +136,8 @@ impl<S: FluxSpine> SpineAdapter<S> {
         Ok(())
     }
 
-    /// Subscribe to future broadcasts of `T` without consuming; repeated calls
-    /// are no-ops.
+    /// Subscribe to broadcasts of `T` without consuming, from where a first
+    /// read would start; repeated calls are no-ops.
     #[inline]
     pub fn subscribe_broadcast<T: 'static + Copy>(&mut self)
     where
@@ -144,6 +145,17 @@ impl<S: FluxSpine> SpineAdapter<S> {
     {
         let c = self.consumers.as_mut();
         c.inner.subscribe_broadcast();
+    }
+
+    /// Where this tile's first read of `T` starts, overriding the queue's
+    /// default; call before that read or `subscribe_broadcast`. See
+    /// [`crate::communication::queue::ConsumerBare::set_start`].
+    #[inline]
+    pub fn set_start<T: 'static + Copy>(&mut self, start: StartPosition)
+    where
+        S::Consumers: AsMut<SpineConsumer<T>>,
+    {
+        self.consumers.as_mut().inner.set_start(start);
     }
 
     #[inline]
@@ -279,6 +291,27 @@ impl<S: FluxSpine> SpineAdapter<S> {
         consumed
     }
 
+    /// Like [`Self::consume_collaborative`], but claims a slot on the shared
+    /// cursor only once it is ready instead of pre-claiming future slots. Use
+    /// when workers run variable-duration or slow jobs so a busy worker never
+    /// holds an unread slot while peers are idle. Do not mix eager and lazy
+    /// collaborative reads on the same consumer or group.
+    #[inline]
+    pub fn consume_collaborative_lazy<T, F>(&mut self, mut f: F) -> bool
+    where
+        T: 'static + Copy,
+        S::Consumers: AsMut<SpineConsumer<T>>,
+        S::Producers: SpineProducers,
+        F: FnMut(T, &mut S::Producers),
+    {
+        let c: &mut SpineConsumer<T> = self.consumers.as_mut();
+        let consumed = c.consume_collaborative_lazy(&mut self.producers, &mut f);
+        if consumed {
+            self.did_work = true;
+        }
+        consumed
+    }
+
     #[inline]
     /// Drains the queue, passing every outcome except an empty queue to
     /// `handle`. Returns whether `handle` ran at least once.
@@ -348,6 +381,33 @@ impl<S: FluxSpine> SpineAdapter<S> {
     }
 
     #[inline]
+    /// Like [`Self::consume_with_dcache_collaborative`], but claims a slot on
+    /// the shared cursor only once it is ready instead of pre-claiming future
+    /// slots. Use when workers run variable-duration or slow jobs.
+    pub fn consume_with_dcache_collaborative_lazy<T, R, F, G>(
+        &mut self,
+        mut read: F,
+        mut handle: G,
+    ) -> bool
+    where
+        T: 'static + Copy,
+        S::Consumers: AsMut<SpineDCacheConsumer<T>>,
+        S::Producers: SpineProducers,
+        F: FnMut(T, &[u8], &mut S::Producers) -> R,
+        G: FnMut(DCacheRead<T, R>, &mut S::Producers),
+    {
+        let c: &mut SpineDCacheConsumer<T> = self.consumers.as_mut();
+        let Some(result) = c.consume_collaborative_lazy(&mut self.producers, |msg, payload, p| {
+            read(msg, payload, p)
+        }) else {
+            return false;
+        };
+        self.did_work |= !matches!(result, DCacheRead::SpedPast);
+        handle(result, &mut self.producers);
+        true
+    }
+
+    #[inline]
     /// Internal-message variant of [`Self::consume_with_dcache`].
     pub fn consume_with_dcache_internal_message<T, R, F, G>(
         &mut self,
@@ -399,6 +459,34 @@ impl<S: FluxSpine> SpineAdapter<S> {
         true
     }
 
+    #[inline]
+    /// Internal-message variant of
+    /// [`Self::consume_with_dcache_collaborative_lazy`].
+    pub fn consume_with_dcache_collaborative_lazy_internal_message<T, R, F, G>(
+        &mut self,
+        mut read: F,
+        mut handle: G,
+    ) -> bool
+    where
+        T: 'static + Copy,
+        S::Consumers: AsMut<SpineDCacheConsumer<T>>,
+        S::Producers: SpineProducers,
+        F: FnMut(&InternalMessage<T>, &[u8], &mut S::Producers) -> R,
+        G: FnMut(DCacheRead<InternalMessage<T>, R>, &mut S::Producers),
+    {
+        let c: &mut SpineDCacheConsumer<T> = self.consumers.as_mut();
+        let Some(result) = c
+            .consume_collaborative_lazy_internal_message(&mut self.producers, |msg, payload, p| {
+                read(msg, payload, p)
+            })
+        else {
+            return false;
+        };
+        self.did_work |= !matches!(result, DCacheRead::SpedPast);
+        handle(result, &mut self.producers);
+        true
+    }
+
     /// Override the collaborative group label for queue `T`. By default each
     /// tile instance gets a unique label (`TileType-N`) set automatically at
     /// attach time. Group label can be set in `Tile::init` to share a group
@@ -423,6 +511,15 @@ impl<S: FluxSpine> SpineAdapter<S> {
     {
         let c: &mut SpineDCacheConsumer<T> = self.consumers.as_mut();
         c.inner.set_collaborative_group(group_label);
+    }
+
+    /// [`Self::set_start`] for a dcache-backed queue.
+    pub fn set_start_dcache<T: 'static + Copy>(&mut self, start: StartPosition)
+    where
+        S::Consumers: AsMut<SpineDCacheConsumer<T>>,
+    {
+        let c: &mut SpineDCacheConsumer<T> = self.consumers.as_mut();
+        c.inner.set_start(start);
     }
 
     #[inline]

@@ -40,5 +40,5 @@ thread_local! {
 
 #[inline]
 pub(crate) fn read() -> Option<PerfSample> {
-    COUNTERS.with(|c| c.as_ref().map(Counters::read))
+    COUNTERS.try_with(|c| c.as_ref().map(Counters::read)).ok().flatten()
 }

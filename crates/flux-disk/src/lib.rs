@@ -2,34 +2,55 @@
 //!
 //! [`DiskIo`] is the disk counterpart of `flux-network`'s poll-driven TCP
 //! types: every call submits work and returns immediately, and completions
-//! are delivered as borrowed [`DiskEvent`]s from [`DiskIo::poll_with`], which
-//! never blocks. Readiness polling (mio/epoll) cannot express regular-file
-//! I/O — files are always "ready" and reads still block — so this is built on
-//! `io_uring` completions instead: operations are pushed onto the kernel's
-//! submission ring and reaped from its completion ring without waiting.
+//! are delivered as borrowed [`DiskEvent`]s from [`DiskIo::poll_with`].
+//! Readiness polling (mio/epoll) cannot express regular-file I/O — files are
+//! always "ready" and reads still block — so this is built on `io_uring`
+//! completions instead: operations are pushed onto the kernel's submission
+//! ring and reaped from its completion ring without waiting.
+//!
+//! Where `io_uring` is refused (container seccomp profiles, gVisor,
+//! `kernel.io_uring_disabled`), absent, or lacks an operation `DiskIo` issues,
+//! the whole process runs operations on worker threads instead, one pool per
+//! submitting thread as `io_uring` keeps one, and reports their completions
+//! the same way. Where `io_uring` lacks only `ftruncate` (before Linux 6.9),
+//! only truncates run on those threads. The choice is made once per process,
+//! on first use. Reads the page cache serves without blocking still
+//! complete on the calling thread. Where operations run on worker threads,
+//! calls may block briefly while a worker queues or takes one.
 //!
 //! Operations on one file run concurrently, except [`DiskIo::sync_all`],
 //! [`DiskIo::sync_data`], [`DiskIo::truncate`], [`DiskIo::rename`],
-//! [`DiskIo::link`], [`DiskIo::unlink`] and [`DiskIo::close`], which act as
-//! barriers: they start only after every earlier operation on that file has
-//! completed, so a sync covers all earlier writes and structural changes
-//! cannot race them. Truncates, renames, links and unlinks additionally
-//! prevent later operations from starting until they complete. Operations
-//! submitted before the file finished opening are queued and dispatched once
-//! the descriptor is available.
+//! [`DiskIo::rename_path`], [`DiskIo::link`], [`DiskIo::unlink`],
+//! [`DiskIo::remove_dir`], [`DiskIo::create_dir`] and [`DiskIo::close`], which
+//! act as barriers: they start only after every earlier operation on that file
+//! has completed, so a sync covers all earlier writes and structural changes
+//! cannot race them. Truncates, renames, links, unlinks, directory removals and
+//! directory creations additionally prevent later operations from starting
+//! until they complete. Operations submitted before the file
+//! finished opening are queued and dispatched once the descriptor is
+//! available.
+
+mod backend;
+mod emulation;
+mod hybrid;
+mod uring;
 
 use std::{
     collections::VecDeque,
     ffi::CString,
     io,
     mem::MaybeUninit,
-    os::unix::ffi::OsStrExt,
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Path, PathBuf},
 };
 
 use flux_timing::{Duration, Instant};
-use io_uring::{IoUring, opcode, squeue, types};
 use tracing::warn;
+
+use crate::backend::{Backend, Op};
 
 const INITIAL_FILE_CAPACITY: usize = 8;
 const INITIAL_IN_FLIGHT_CAPACITY: usize = 64;
@@ -41,7 +62,6 @@ const PENDING_WARNING_INTERVAL_SECS: u64 = 10;
 const MAX_OP_BYTES: usize = 1 << 30;
 /// Minimum and fallback buffer capacity for [`DiskIo::read_to_end`].
 const READ_TO_END_CHUNK: usize = 64 * 1024;
-const EMPTY_PATH: &[u8] = b"\0";
 
 /// Identifies one open (or opening) file. Tokens are never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -177,11 +197,13 @@ impl OpenOptions {
 /// Configuration for one [`DiskIo`] instance.
 #[derive(Clone, Copy, Debug)]
 pub struct DiskConfig {
-    /// `io_uring` submission queue depth. Also bounds how many operations
-    /// reach the kernel per [`DiskIo::poll_with`] call.
+    /// `io_uring` submission queue depth, or without it the operations handed
+    /// to the workers at once. Also bounds how many operations are handed on
+    /// per [`DiskIo::poll_with`] call.
     pub ring_entries: u32,
-    /// Most operations concurrently owned by the kernel. Clamped to the
-    /// ring's completion queue capacity so completions can never be dropped.
+    /// Most operations concurrently owned by the kernel or the workers. With
+    /// `io_uring`, clamped to the ring's completion queue capacity so
+    /// completions can never be dropped.
     pub max_in_flight: usize,
     /// Emit rate-limited warnings above this many queued operations. The
     /// queue is allowed to continue growing.
@@ -198,6 +220,7 @@ impl Default for DiskConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailedOp {
     Open,
+    FileLen,
     Read { offset: u64, len: usize },
     Write { offset: u64, len: usize },
     Sync,
@@ -205,6 +228,7 @@ pub enum FailedOp {
     Rename,
     Link,
     Unlink,
+    CreateDir,
     Close,
 }
 
@@ -218,18 +242,33 @@ pub enum DiskEvent<'a> {
     Read { file: FileToken, offset: u64, payload: &'a [u8], eof: bool },
     /// A write was fully applied at `offset`.
     Written { file: FileToken, offset: u64, len: usize },
+    /// [`DiskIo::file_len`] finished.
+    FileLen { file: FileToken, len: u64 },
+    /// A [`DiskIo::read_at_into`] finished: `len` bytes landed in the
+    /// caller's memory. `eof` is as for [`DiskEvent::Read`].
+    ReadInto { file: FileToken, offset: u64, len: usize, eof: bool },
+    /// A read queued with a caller's buffer finished, or failed with `error`.
+    /// `buf` holds the bytes read and comes back either way; `eof` is as for
+    /// [`DiskEvent::Read`].
+    ReadOwned { file: FileToken, offset: u64, buf: Vec<u8>, eof: bool, error: Option<io::Error> },
+    /// A write queued with a caller's buffer was fully applied at `offset`, or
+    /// failed with `error`. `buf` comes back either way.
+    WrittenOwned { file: FileToken, offset: u64, buf: Vec<u8>, error: Option<io::Error> },
     /// A [`DiskIo::sync_all`] or [`DiskIo::sync_data`] barrier finished;
     /// every
     /// write submitted before it is durable.
     Synced { file: FileToken, operation_id: OperationId },
     /// The file was truncated to `len` bytes.
     Truncated { file: FileToken, len: u64, operation_id: OperationId },
-    /// The open file was atomically renamed.
+    /// The open file, or the path given to [`DiskIo::rename_path`], was
+    /// atomically renamed.
     Renamed { file: FileToken, operation_id: OperationId },
     /// The open file now has the name given to [`DiskIo::link`].
     Linked { file: FileToken, operation_id: OperationId },
-    /// The name given to [`DiskIo::unlink`] is gone.
+    /// The name given to [`DiskIo::unlink`] or [`DiskIo::remove_dir`] is gone.
     Unlinked { file: FileToken, operation_id: OperationId },
+    /// The directory given to [`DiskIo::create_dir`] exists.
+    DirectoryCreated { file: FileToken, operation_id: OperationId },
     /// The file was closed and its token retired.
     Closed { file: FileToken },
     /// An operation failed. `Failed { op: FailedOp::Open, .. }` retires the
@@ -240,15 +279,69 @@ pub enum DiskEvent<'a> {
 }
 
 enum PendingOp {
-    Open { path: CString, flags: i32, mode: libc::mode_t },
-    Read { offset: u64, len: usize, to_end: bool },
-    ReadToEnd { offset: u64 },
-    Write { buf: Vec<u8>, offset: u64 },
-    Sync { data_only: bool, operation_id: OperationId },
-    Truncate { len: u64, operation_id: OperationId },
-    Rename { destination: CString, destination_path: PathBuf, operation_id: OperationId },
-    Link { destination: CString, destination_path: PathBuf, operation_id: OperationId },
-    Unlink { path: CString, operation_id: OperationId },
+    Open {
+        path: CString,
+        flags: i32,
+        mode: libc::mode_t,
+    },
+    /// `buf` is the caller's for an owned read; a pooled read takes one at
+    /// dispatch.
+    Read {
+        offset: u64,
+        len: usize,
+        to_end: bool,
+        buf: Option<Vec<u8>>,
+    },
+    ReadToEnd {
+        offset: u64,
+        buf: Option<Vec<u8>>,
+    },
+    ReadInto {
+        target: CallerMemory,
+        offset: u64,
+        len: usize,
+    },
+    WriteFrom {
+        source: CallerMemory,
+        offset: u64,
+        len: usize,
+    },
+    FileLen,
+    Write {
+        buf: Vec<u8>,
+        offset: u64,
+        owned: bool,
+    },
+    Sync {
+        data_only: bool,
+        operation_id: OperationId,
+    },
+    Truncate {
+        len: u64,
+        operation_id: OperationId,
+    },
+    /// `source: None` renames the open file, which then takes
+    /// `destination_path`; otherwise `destination_path` is `None`.
+    Rename {
+        source: Option<CString>,
+        destination: CString,
+        destination_path: Option<PathBuf>,
+        operation_id: OperationId,
+    },
+    Link {
+        destination: CString,
+        destination_path: PathBuf,
+        operation_id: OperationId,
+    },
+    Unlink {
+        path: CString,
+        directory: bool,
+        operation_id: OperationId,
+    },
+    CreateDir {
+        path: CString,
+        operation_id: OperationId,
+    },
     Close,
 }
 
@@ -264,15 +357,33 @@ enum InFlightOp {
         wanted: usize,
         have: usize,
         to_end: bool,
+        owned: bool,
     },
     Statx {
         offset: u64,
+        statx: Box<MaybeUninit<libc::statx>>,
+        buf: Option<Vec<u8>>,
+    },
+    ReadInto {
+        target: CallerMemory,
+        offset: u64,
+        wanted: usize,
+        have: usize,
+    },
+    WriteFrom {
+        source: CallerMemory,
+        offset: u64,
+        len: usize,
+        written: usize,
+    },
+    FileLen {
         statx: Box<MaybeUninit<libc::statx>>,
     },
     Write {
         buf: Vec<u8>,
         offset: u64,
         written: usize,
+        owned: bool,
     },
     Sync {
         data_only: bool,
@@ -282,10 +393,12 @@ enum InFlightOp {
         len: u64,
         operation_id: OperationId,
     },
+    /// `destination_path` becomes the file's path; `None` for a path rename,
+    /// which leaves the ordering file's path alone.
     Rename {
         source: CString,
         destination: CString,
-        destination_path: PathBuf,
+        destination_path: Option<PathBuf>,
         operation_id: OperationId,
     },
     Link {
@@ -296,10 +409,24 @@ enum InFlightOp {
     },
     Unlink {
         path: CString,
+        directory: bool,
+        operation_id: OperationId,
+    },
+    CreateDir {
+        path: CString,
         operation_id: OperationId,
     },
     Close,
 }
+
+/// Caller memory a [`DiskIo::read_at_into`] fills or a
+/// [`DiskIo::write_at_from`] drains.
+struct CallerMemory(*mut u8);
+
+// SAFETY: the caller of `read_at_into` or `write_at_from` keeps the memory
+// valid and untouched until its completion, whichever thread drives the
+// `DiskIo`.
+unsafe impl Send for CallerMemory {}
 
 struct InFlight {
     file: FileToken,
@@ -320,16 +447,17 @@ struct File {
     queue: VecDeque<PendingOp>,
 }
 
-/// A collection of files driven by one nonblocking `io_uring`.
+/// A collection of files driven by one nonblocking `io_uring`, or by worker
+/// threads where `io_uring` is unavailable.
 ///
-/// Submitting calls never block: operations wait in a per-file queue, move to
-/// the kernel as ring capacity allows, and complete through
+/// Submitting calls do not wait for I/O: operations wait in a per-file queue,
+/// move to the kernel or the workers as capacity allows, and complete through
 /// [`DiskIo::poll_with`]. Dropping the instance waits for operations already
-/// handed to the kernel (bounded by device latency), abandons queued ones,
+/// handed on (bounded by device latency), abandons queued ones,
 /// and closes remaining descriptors; poll until [`DiskIo::is_idle`] first
 /// when every completion matters.
 pub struct DiskIo {
-    ring: IoUring,
+    backend: Backend,
     max_in_flight: usize,
     pending_warn_ops: Option<usize>,
     files: Vec<File>,
@@ -348,20 +476,54 @@ pub struct DiskIo {
     last_pending_warning: Option<Instant>,
 }
 
+/// Pins the workers that run the calling thread's blocking operations to
+/// `cores`: the kernel's, for every ring the thread drives, and those its own
+/// pool starts from now on.
+///
+/// Unpinned workers inherit the calling thread's CPU affinity and scheduling
+/// policy, as `io_uring`'s do on Linux 6.2 and later, so a thread that spins
+/// on its core or runs under a real-time policy should pin them elsewhere.
+/// Without `io_uring`, and for truncates where it lacks them, the pool of a
+/// `SCHED_FIFO` or `SCHED_RR` thread starts no workers that could run only on
+/// the thread's own cores, and those operations fail with `EDEADLK` until
+/// workers are pinned to another core; `io_uring` itself has no such check.
+pub fn pin_io_workers(cores: &[usize]) -> io::Result<()> {
+    if cores.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no cores to pin to"));
+    }
+    Backend::pin_io_workers(cores)
+}
+
 impl Default for DiskIo {
     fn default() -> Self {
-        Self::new(DiskConfig::default()).expect("couldn't set up an io_uring for disk io")
+        Self::new(DiskConfig::default()).expect("couldn't set up disk io")
     }
 }
 
 impl DiskIo {
     pub fn new(config: DiskConfig) -> io::Result<Self> {
+        Self::with_backend(config, Backend::new)
+    }
+
+    #[cfg(test)]
+    fn emulated(config: DiskConfig) -> io::Result<Self> {
+        Self::with_backend(config, Backend::emulated)
+    }
+
+    #[cfg(test)]
+    fn hybrid(config: DiskConfig) -> io::Result<Self> {
+        Self::with_backend(config, Backend::hybrid)
+    }
+
+    fn with_backend(
+        config: DiskConfig,
+        backend: impl FnOnce(u32, usize) -> io::Result<(Backend, usize)>,
+    ) -> io::Result<Self> {
         assert!(config.ring_entries > 0, "ring_entries must be nonzero");
         assert!(config.max_in_flight > 0, "max_in_flight must be nonzero");
-        let ring = IoUring::new(config.ring_entries)?;
-        let max_in_flight = config.max_in_flight.min(ring.params().cq_entries() as usize);
+        let (backend, max_in_flight) = backend(config.ring_entries, config.max_in_flight)?;
         Ok(Self {
-            ring,
+            backend,
             max_in_flight,
             pending_warn_ops: config.pending_warn_ops,
             files: Vec::with_capacity(INITIAL_FILE_CAPACITY),
@@ -432,7 +594,7 @@ impl DiskIo {
             return false;
         }
         let Some(state) = self.usable_file_mut(file) else { return false };
-        state.queue.push_back(PendingOp::Read { offset, len, to_end: false });
+        state.queue.push_back(PendingOp::Read { offset, len, to_end: false, buf: None });
         self.note_enqueued();
         true
     }
@@ -445,7 +607,91 @@ impl DiskIo {
     /// Returns `false` for unknown or closing tokens.
     pub fn read_to_end(&mut self, file: FileToken, offset: u64) -> bool {
         let Some(state) = self.usable_file_mut(file) else { return false };
-        state.queue.push_back(PendingOp::ReadToEnd { offset });
+        state.queue.push_back(PendingOp::ReadToEnd { offset, buf: None });
+        self.note_enqueued();
+        true
+    }
+
+    /// Like [`Self::read_at`], into `buf` after clearing it: the read never
+    /// touches the buffer pool and `buf` comes back in
+    /// [`DiskEvent::ReadOwned`]. Hands `buf` back for empty reads and unknown
+    /// or closing tokens.
+    pub fn read_at_owned(
+        &mut self,
+        file: FileToken,
+        offset: u64,
+        len: usize,
+        buf: Vec<u8>,
+    ) -> Result<(), Vec<u8>> {
+        if len == 0 {
+            return Err(buf);
+        }
+        let Some(state) = self.usable_file_mut(file) else { return Err(buf) };
+        state.queue.push_back(PendingOp::Read { offset, len, to_end: false, buf: Some(buf) });
+        self.note_enqueued();
+        Ok(())
+    }
+
+    /// Like [`Self::read_to_end`], into `buf` after clearing it; `buf` comes
+    /// back in [`DiskEvent::ReadOwned`]. Hands `buf` back for unknown or
+    /// closing tokens.
+    pub fn read_to_end_owned(
+        &mut self,
+        file: FileToken,
+        offset: u64,
+        buf: Vec<u8>,
+    ) -> Result<(), Vec<u8>> {
+        let Some(state) = self.usable_file_mut(file) else { return Err(buf) };
+        state.queue.push_back(PendingOp::ReadToEnd { offset, buf: Some(buf) });
+        self.note_enqueued();
+        Ok(())
+    }
+
+    pub fn file_len(&mut self, file: FileToken) -> bool {
+        let Some(state) = self.usable_file_mut(file) else { return false };
+        state.queue.push_back(PendingOp::FileLen);
+        self.note_enqueued();
+        true
+    }
+
+    /// # Safety
+    ///
+    /// `target..target + len` must stay valid for writes, and be neither read
+    /// nor written by anything else, until the completion is delivered or
+    /// this `DiskIo` is dropped.
+    pub unsafe fn read_at_into(
+        &mut self,
+        file: FileToken,
+        offset: u64,
+        target: *mut u8,
+        len: usize,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(state) = self.usable_file_mut(file) else { return false };
+        state.queue.push_back(PendingOp::ReadInto { target: CallerMemory(target), offset, len });
+        self.note_enqueued();
+        true
+    }
+
+    /// # Safety
+    ///
+    /// `source..source + len` must stay valid for reads and unchanged until
+    /// the completion is delivered or this `DiskIo` is dropped.
+    pub unsafe fn write_at_from(
+        &mut self,
+        file: FileToken,
+        offset: u64,
+        source: *const u8,
+        len: usize,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(state) = self.usable_file_mut(file) else { return false };
+        let source = CallerMemory(source.cast_mut());
+        state.queue.push_back(PendingOp::WriteFrom { source, offset, len });
         self.note_enqueued();
         true
     }
@@ -470,7 +716,7 @@ impl DiskIo {
         let state = self.usable_file_mut(file).expect("file was just found");
         let offset = state.write_cursor;
         state.write_cursor += len;
-        state.queue.push_back(PendingOp::Write { buf, offset });
+        state.queue.push_back(PendingOp::Write { buf, offset, owned: false });
         self.note_enqueued();
         true
     }
@@ -494,9 +740,43 @@ impl DiskIo {
             return false;
         }
         let state = self.usable_file_mut(file).expect("file was just found");
-        state.queue.push_back(PendingOp::Write { buf, offset });
+        state.queue.push_back(PendingOp::Write { buf, offset, owned: false });
         self.note_enqueued();
         true
+    }
+
+    /// Like [`Self::write_with`], writing the caller's `buf` at the append
+    /// cursor; `buf` never enters the buffer pool and comes back in
+    /// [`DiskEvent::WrittenOwned`]. Hands `buf` back when it is empty or the
+    /// token is unknown or closing.
+    pub fn write_owned(&mut self, file: FileToken, buf: Vec<u8>) -> Result<(), Vec<u8>> {
+        if buf.is_empty() {
+            return Err(buf);
+        }
+        let Some(state) = self.usable_file_mut(file) else { return Err(buf) };
+        let offset = state.write_cursor;
+        state.write_cursor += buf.len() as u64;
+        state.queue.push_back(PendingOp::Write { buf, offset, owned: true });
+        self.note_enqueued();
+        Ok(())
+    }
+
+    /// Like [`Self::write_at_with`], writing the caller's `buf` at `offset`;
+    /// `buf` comes back in [`DiskEvent::WrittenOwned`]. Hands `buf` back when
+    /// it is empty or the token is unknown or closing.
+    pub fn write_at_owned(
+        &mut self,
+        file: FileToken,
+        offset: u64,
+        buf: Vec<u8>,
+    ) -> Result<(), Vec<u8>> {
+        if buf.is_empty() {
+            return Err(buf);
+        }
+        let Some(state) = self.usable_file_mut(file) else { return Err(buf) };
+        state.queue.push_back(PendingOp::Write { buf, offset, owned: true });
+        self.note_enqueued();
+        Ok(())
     }
 
     /// Moves the append cursor used by [`DiskIo::write_with`], e.g. to the
@@ -511,7 +791,7 @@ impl DiskIo {
     /// Queues an `ftruncate` barrier after all earlier operations on `file`.
     /// Later operations do not start until the truncate completes. The append
     /// cursor is unchanged; use [`Self::set_write_cursor`] when repairing an
-    /// append-only file. Requires Linux 6.9 or newer.
+    /// append-only file.
     ///
     /// Returns an ID echoed by its completion or failure event, or `None` for
     /// unknown or closing tokens.
@@ -534,11 +814,27 @@ impl DiskIo {
         destination: P,
     ) -> io::Result<Option<OperationId>> {
         let destination_path = destination.as_ref();
-        let destination = CString::new(destination_path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a nul byte"))?;
+        let destination = c_path(destination_path)?;
         Ok(self.enqueue_operation(file, |operation_id| PendingOp::Rename {
+            source: None,
             destination,
-            destination_path: destination_path.to_path_buf(),
+            destination_path: Some(destination_path.to_path_buf()),
+            operation_id,
+        }))
+    }
+
+    pub fn rename_path<P: AsRef<Path>, Q: AsRef<Path>>(
+        &mut self,
+        file: FileToken,
+        from: P,
+        to: Q,
+    ) -> io::Result<Option<OperationId>> {
+        let source = c_path(from.as_ref())?;
+        let destination = c_path(to.as_ref())?;
+        Ok(self.enqueue_operation(file, |operation_id| PendingOp::Rename {
+            source: Some(source),
+            destination,
+            destination_path: None,
             operation_id,
         }))
     }
@@ -546,8 +842,7 @@ impl DiskIo {
     /// Queues giving the open file the name `path`, for a file opened with
     /// [`OpenOptions::tmpfile`], after all earlier operations on it. Fails
     /// with `EEXIST` when the name is taken. A successful link makes `path`
-    /// the file's path, so a later [`DiskIo::rename`] moves it. Needs Linux
-    /// 5.15.
+    /// the file's path, so a later [`DiskIo::rename`] moves it.
     ///
     /// Returns an ID echoed by its completion or failure event, or `None` for
     /// unknown or closing tokens. A path containing a nul byte returns an
@@ -568,8 +863,7 @@ impl DiskIo {
     }
 
     /// Queues removal of the name `path`, after all earlier operations on
-    /// `file` and before later ones. The file itself is untouched. Needs
-    /// Linux 5.11.
+    /// `file` and before later ones. The file itself is untouched.
     ///
     /// Returns an ID echoed by its completion or failure event, or `None` for
     /// unknown or closing tokens. A path containing a nul byte returns an
@@ -579,9 +873,44 @@ impl DiskIo {
         file: FileToken,
         path: P,
     ) -> io::Result<Option<OperationId>> {
+        let path = c_path(path.as_ref())?;
+        Ok(self.enqueue_operation(file, |operation_id| PendingOp::Unlink {
+            path,
+            directory: false,
+            operation_id,
+        }))
+    }
+
+    pub fn remove_dir<P: AsRef<Path>>(
+        &mut self,
+        file: FileToken,
+        path: P,
+    ) -> io::Result<Option<OperationId>> {
+        let path = c_path(path.as_ref())?;
+        Ok(self.enqueue_operation(file, |operation_id| PendingOp::Unlink {
+            path,
+            directory: true,
+            operation_id,
+        }))
+    }
+
+    /// Queues creating the directory `path`, like [`std::fs::create_dir`],
+    /// after all earlier operations on `file` and before later ones; `file`
+    /// only orders it, so a directory opened with [`Self::open_directory`]
+    /// serves. Fails with `EEXIST` when the name is taken. Parents are not
+    /// created: queue one call per missing level, outermost first.
+    ///
+    /// Returns an ID echoed by its completion or failure event, or `None` for
+    /// unknown or closing tokens. A path containing a nul byte returns an
+    /// error without queueing an operation.
+    pub fn create_dir<P: AsRef<Path>>(
+        &mut self,
+        file: FileToken,
+        path: P,
+    ) -> io::Result<Option<OperationId>> {
         let path = CString::new(path.as_ref().as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a nul byte"))?;
-        Ok(self.enqueue_operation(file, |operation_id| PendingOp::Unlink { path, operation_id }))
+        Ok(self.enqueue_operation(file, |operation_id| PendingOp::CreateDir { path, operation_id }))
     }
 
     /// Queues a full-integrity `fsync` barrier, the durability of
@@ -622,14 +951,33 @@ impl DiskIo {
         true
     }
 
+    pub fn submit(&mut self) {
+        self.dispatch_pending();
+        self.flush_submissions();
+    }
+
     /// Whether every submitted operation has completed and been reported.
     pub fn is_idle(&self) -> bool {
         self.pending_count == 0 && self.in_flight_count == 0
     }
 
-    /// Reaps finished operations, dispatches queued ones, and submits to the
-    /// kernel — all without blocking. Completions that the kernel satisfied
-    /// inline (e.g. page-cache hits) are reported within the same call.
+    /// Caps the workers that run blocking operations for the threads driving
+    /// this instance: `bounded` for file operations, `unbounded` for
+    /// `io_uring` work that can block indefinitely, which this crate does not
+    /// issue. `0` leaves a value unchanged; without `io_uring`, values above
+    /// 128 count as 128. Returns the previous values: with `io_uring` the
+    /// calling thread's kernel pool's (zero while the thread has no ring),
+    /// else those last set through this instance (zero while unset).
+    pub fn limit_io_workers(&mut self, bounded: u32, unbounded: u32) -> io::Result<[u32; 2]> {
+        let mut limits = [bounded, unbounded];
+        self.backend.limit_io_workers(&mut limits)?;
+        Ok(limits)
+    }
+
+    /// Reaps finished operations, dispatches queued ones, and hands them to the
+    /// kernel or the workers, without waiting for I/O. Operations completed
+    /// without blocking (e.g. page-cache hits) are reported within the same
+    /// call.
     pub fn poll_with<F>(&mut self, mut handler: F)
     where
         F: for<'a> FnMut(DiskEvent<'a>),
@@ -713,7 +1061,7 @@ impl DiskIo {
         let mut file_index = 0;
         while file_index < self.files.len() {
             loop {
-                if self.in_flight_count >= self.max_in_flight || self.ring.submission().is_full() {
+                if self.in_flight_count >= self.max_in_flight || self.backend.submission_full() {
                     return;
                 }
                 let file = &self.files[file_index];
@@ -725,12 +1073,16 @@ impl DiskIo {
                     PendingOp::Open { .. } => true,
                     PendingOp::Read { .. } |
                     PendingOp::ReadToEnd { .. } |
+                    PendingOp::ReadInto { .. } |
+                    PendingOp::WriteFrom { .. } |
+                    PendingOp::FileLen |
                     PendingOp::Write { .. } => file.fd.is_some(),
                     PendingOp::Sync { .. } |
                     PendingOp::Truncate { .. } |
                     PendingOp::Rename { .. } |
                     PendingOp::Link { .. } |
                     PendingOp::Unlink { .. } |
+                    PendingOp::CreateDir { .. } |
                     PendingOp::Close => file.fd.is_some() && file.in_flight == 0,
                 };
                 if !ready {
@@ -751,28 +1103,41 @@ impl DiskIo {
             PendingOp::Truncate { .. } |
                 PendingOp::Rename { .. } |
                 PendingOp::Link { .. } |
-                PendingOp::Unlink { .. }
+                PendingOp::Unlink { .. } |
+                PendingOp::CreateDir { .. }
         );
         let op = match op {
             PendingOp::Open { path, flags, mode } => InFlightOp::Open { path, flags, mode },
-            PendingOp::Read { offset, len, to_end } => InFlightOp::Read {
-                buf: self.take_buffer_with_capacity(len),
+            PendingOp::Read { offset, len, to_end, buf } => InFlightOp::Read {
+                owned: buf.is_some(),
+                buf: self.read_buffer(buf, len),
                 offset,
                 wanted: len,
                 have: 0,
                 to_end,
             },
-            PendingOp::ReadToEnd { offset } => {
-                InFlightOp::Statx { offset, statx: Box::new(MaybeUninit::uninit()) }
+            PendingOp::ReadToEnd { offset, buf } => {
+                InFlightOp::Statx { offset, statx: Box::new(MaybeUninit::uninit()), buf }
             }
-            PendingOp::Write { buf, offset } => InFlightOp::Write { buf, offset, written: 0 },
+            PendingOp::ReadInto { target, offset, len } => {
+                InFlightOp::ReadInto { target, offset, wanted: len, have: 0 }
+            }
+            PendingOp::WriteFrom { source, offset, len } => {
+                InFlightOp::WriteFrom { source, offset, len, written: 0 }
+            }
+            PendingOp::FileLen => InFlightOp::FileLen { statx: Box::new(MaybeUninit::uninit()) },
+            PendingOp::Write { buf, offset, owned } => {
+                InFlightOp::Write { buf, offset, written: 0, owned }
+            }
             PendingOp::Sync { data_only, operation_id } => {
                 InFlightOp::Sync { data_only, operation_id }
             }
             PendingOp::Truncate { len, operation_id } => InFlightOp::Truncate { len, operation_id },
-            PendingOp::Rename { destination, destination_path, operation_id } => {
-                let source = CString::new(self.files[file_index].path.as_os_str().as_bytes())
-                    .expect("an opened path cannot contain a nul byte");
+            PendingOp::Rename { source, destination, destination_path, operation_id } => {
+                let source = source.unwrap_or_else(|| {
+                    c_path(&self.files[file_index].path)
+                        .expect("an opened path cannot contain a nul byte")
+                });
                 InFlightOp::Rename { source, destination, destination_path, operation_id }
             }
             PendingOp::Link { destination, destination_path, operation_id } => {
@@ -782,7 +1147,12 @@ impl DiskIo {
                 let source = CString::new(format!("/proc/self/fd/{fd}")).expect("no nul byte");
                 InFlightOp::Link { source, destination, destination_path, operation_id }
             }
-            PendingOp::Unlink { path, operation_id } => InFlightOp::Unlink { path, operation_id },
+            PendingOp::Unlink { path, directory, operation_id } => {
+                InFlightOp::Unlink { path, directory, operation_id }
+            }
+            PendingOp::CreateDir { path, operation_id } => {
+                InFlightOp::CreateDir { path, operation_id }
+            }
             PendingOp::Close => InFlightOp::Close,
         };
         let slot = self.alloc_slot(InFlight { file: token, op });
@@ -792,17 +1162,14 @@ impl DiskIo {
         self.push_slot(slot as u64);
     }
 
-    fn build_sqe(&mut self, user_data: u64) -> squeue::Entry {
-        let slot = user_data as usize;
+    #[inline(always)]
+    fn describe(&mut self, slot: usize) -> Op {
         let token = self.slab[slot].as_ref().expect("in-flight slot occupied").file;
         let fd = self.files.iter().find(|file| file.token == token).and_then(|file| file.fd);
         let entry = self.slab[slot].as_mut().expect("in-flight slot occupied");
-        let sqe = match &mut entry.op {
+        match &mut entry.op {
             InFlightOp::Open { path, flags, mode } => {
-                opcode::OpenAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
-                    .flags(*flags)
-                    .mode(*mode)
-                    .build()
+                Op::Open { path: path.as_ptr(), flags: *flags, mode: *mode }
             }
             InFlightOp::Read { buf, offset, wanted, have, .. } => {
                 let fd = fd.expect("read dispatched without an open fd");
@@ -810,84 +1177,97 @@ impl DiskIo {
                 // SAFETY: `have < wanted <= buf.capacity()`, so the pointer
                 // stays inside the buffer's allocation.
                 let ptr = unsafe { buf.as_mut_ptr().add(*have) };
-                opcode::Read::new(types::Fd(fd), ptr, chunk).offset(*offset + *have as u64).build()
+                Op::Read { fd, ptr, len: chunk, offset: *offset + *have as u64 }
             }
-            InFlightOp::Statx { statx, .. } => {
+            InFlightOp::ReadInto { target, offset, wanted, have } => {
+                let fd = fd.expect("read dispatched without an open fd");
+                let chunk = (*wanted - *have).min(MAX_OP_BYTES) as u32;
+                // SAFETY: `have < wanted`, and the caller of `read_at_into`
+                // keeps `wanted` bytes at the target valid.
+                let ptr = unsafe { target.0.add(*have) };
+                Op::Read { fd, ptr, len: chunk, offset: *offset + *have as u64 }
+            }
+            InFlightOp::WriteFrom { source, offset, len, written } => {
+                let fd = fd.expect("write dispatched without an open fd");
+                let chunk = (*len - *written).min(MAX_OP_BYTES) as u32;
+                // SAFETY: `written < len`, and the caller of `write_at_from`
+                // keeps `len` bytes at the source valid.
+                let ptr = unsafe { source.0.add(*written) };
+                Op::Write { fd, ptr, len: chunk, offset: *offset + *written as u64 }
+            }
+            InFlightOp::Statx { statx, .. } | InFlightOp::FileLen { statx } => {
                 let fd = fd.expect("statx dispatched without an open fd");
-                opcode::Statx::new(
-                    types::Fd(fd),
-                    EMPTY_PATH.as_ptr().cast(),
-                    statx.as_mut_ptr().cast(),
-                )
-                .flags(libc::AT_STATX_SYNC_AS_STAT | libc::AT_EMPTY_PATH)
-                .mask(libc::STATX_SIZE)
-                .build()
+                Op::Statx { fd, statx: statx.as_mut_ptr() }
             }
-            InFlightOp::Write { buf, offset, written } => {
+            InFlightOp::Write { buf, offset, written, .. } => {
                 let fd = fd.expect("write dispatched without an open fd");
                 let chunk = (buf.len() - *written).min(MAX_OP_BYTES) as u32;
                 // SAFETY: `written < buf.len()`, so the pointer stays inside
                 // the buffer's allocation.
                 let ptr = unsafe { buf.as_ptr().add(*written) };
-                opcode::Write::new(types::Fd(fd), ptr, chunk)
-                    .offset(*offset + *written as u64)
-                    .build()
+                Op::Write { fd, ptr, len: chunk, offset: *offset + *written as u64 }
             }
             InFlightOp::Sync { data_only, .. } => {
                 let fd = fd.expect("sync dispatched without an open fd");
-                let mut sync = opcode::Fsync::new(types::Fd(fd));
-                if *data_only {
-                    sync = sync.flags(types::FsyncFlags::DATASYNC);
-                }
-                sync.build()
+                Op::Fsync { fd, data_only: *data_only }
             }
             InFlightOp::Truncate { len, .. } => {
                 let fd = fd.expect("truncate dispatched without an open fd");
-                opcode::Ftruncate::new(types::Fd(fd), *len).build()
+                Op::Ftruncate { fd, len: *len }
             }
-            InFlightOp::Rename { source, destination, .. } => opcode::RenameAt::new(
-                types::Fd(libc::AT_FDCWD),
-                source.as_ptr(),
-                types::Fd(libc::AT_FDCWD),
-                destination.as_ptr(),
-            )
-            .build(),
-            InFlightOp::Link { source, destination, .. } => opcode::LinkAt::new(
-                types::Fd(libc::AT_FDCWD),
-                source.as_ptr(),
-                types::Fd(libc::AT_FDCWD),
-                destination.as_ptr(),
-            )
-            .flags(libc::AT_SYMLINK_FOLLOW)
-            .build(),
-            InFlightOp::Unlink { path, .. } => {
-                opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr()).build()
+            InFlightOp::Rename { source, destination, .. } => {
+                Op::RenameAt { source: source.as_ptr(), destination: destination.as_ptr() }
             }
+            InFlightOp::Link { source, destination, .. } => {
+                Op::LinkAt { source: source.as_ptr(), destination: destination.as_ptr() }
+            }
+            InFlightOp::Unlink { path, directory, .. } => {
+                let flags = if *directory { libc::AT_REMOVEDIR } else { 0 };
+                Op::UnlinkAt { path: path.as_ptr(), flags }
+            }
+            InFlightOp::CreateDir { path, .. } => Op::MkDirAt { path: path.as_ptr() },
             InFlightOp::Close => {
                 let fd = fd.expect("close dispatched without an open fd");
-                opcode::Close::new(types::Fd(fd)).build()
+                Op::Close { fd }
             }
-        };
-        sqe.user_data(user_data)
+        }
     }
 
     fn push_slot(&mut self, user_data: u64) {
-        let sqe = self.build_sqe(user_data);
-        // SAFETY: every buffer and path the entry references lives in
-        // `self.slab` until the completion for `user_data` is reaped, and its
-        // heap storage is never touched while the kernel owns the operation.
-        if unsafe { self.ring.submission().push(&sqe) }.is_ok() {
+        // Every push but a plain ring's stays out of line, so on the ring path
+        // describing the operation fuses with the ring's encoder.
+        let pushed = if self.backend.is_ring() {
+            self.push_op(user_data)
+        } else {
+            self.push_op_out_of_line(user_data)
+        };
+        if pushed {
             self.need_submit = true;
         } else {
             self.stalled.push(user_data);
         }
     }
 
+    #[inline(always)]
+    fn push_op(&mut self, user_data: u64) -> bool {
+        let op = self.describe(user_data as usize);
+        // SAFETY: every buffer and path `op` references lives in `self.slab`
+        // until the completion for `user_data` is reaped, and its heap storage
+        // is never touched while the backend owns the operation.
+        unsafe { self.backend.push(op, user_data) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_op_out_of_line(&mut self, user_data: u64) -> bool {
+        self.push_op(user_data)
+    }
+
     fn flush_submissions(&mut self) {
         if !self.need_submit {
             return;
         }
-        match self.ring.submit() {
+        match self.backend.submit() {
             Ok(_) => self.need_submit = false,
             Err(err)
                 if matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)) => {
@@ -902,7 +1282,7 @@ impl DiskIo {
     {
         let mut completions = std::mem::take(&mut self.completions);
         completions.clear();
-        completions.extend(self.ring.completion().map(|cqe| (cqe.user_data(), cqe.result())));
+        self.backend.reap(&mut completions);
         for &(user_data, result) in &completions {
             self.complete(user_data, result, handler);
         }
@@ -941,8 +1321,23 @@ impl DiskIo {
             InFlightOp::Read { .. } | InFlightOp::Write { .. } => {
                 self.complete_transfer(user_data, file_index, entry.op, result, handler);
             }
-            InFlightOp::Statx { offset, statx } => {
-                self.complete_statx(user_data, file_index, offset, statx, result);
+            InFlightOp::Statx { offset, statx, buf } => {
+                self.complete_statx(user_data, file_index, offset, &statx, buf, result);
+            }
+            InFlightOp::FileLen { statx } => {
+                self.finish_op(slot, file_index);
+                match statx_len(&statx, result) {
+                    Ok(len) => handler(DiskEvent::FileLen { file: token, len }),
+                    Err(error) => handler(DiskEvent::Failed {
+                        file: token,
+                        op: FailedOp::FileLen,
+                        operation_id: None,
+                        error,
+                    }),
+                }
+            }
+            InFlightOp::ReadInto { .. } | InFlightOp::WriteFrom { .. } => {
+                self.complete_caller_memory(user_data, file_index, entry.op, result, handler);
             }
             InFlightOp::Sync { operation_id, .. } => {
                 self.finish_op(slot, file_index);
@@ -972,7 +1367,10 @@ impl DiskIo {
                     handler(DiskEvent::Truncated { file: token, len, operation_id });
                 }
             }
-            InFlightOp::Rename { .. } | InFlightOp::Link { .. } | InFlightOp::Unlink { .. } => {
+            InFlightOp::Rename { .. } |
+            InFlightOp::Link { .. } |
+            InFlightOp::Unlink { .. } |
+            InFlightOp::CreateDir { .. } => {
                 self.complete_name_op(slot, file_index, entry.op, result, handler);
             }
             InFlightOp::Close => {
@@ -1008,7 +1406,7 @@ impl DiskIo {
         let file = self.files[file_index].token;
         let (failed, operation_id, new_path, done) = match op {
             InFlightOp::Rename { destination_path, operation_id, .. } => {
-                (FailedOp::Rename, operation_id, Some(destination_path), DiskEvent::Renamed {
+                (FailedOp::Rename, operation_id, destination_path, DiskEvent::Renamed {
                     file,
                     operation_id,
                 })
@@ -1022,7 +1420,15 @@ impl DiskIo {
             InFlightOp::Unlink { operation_id, .. } => {
                 (FailedOp::Unlink, operation_id, None, DiskEvent::Unlinked { file, operation_id })
             }
-            _ => unreachable!("complete_name_op only receives renames, links and unlinks"),
+            InFlightOp::CreateDir { operation_id, .. } => {
+                (FailedOp::CreateDir, operation_id, None, DiskEvent::DirectoryCreated {
+                    file,
+                    operation_id,
+                })
+            }
+            _ => unreachable!(
+                "complete_name_op only receives renames, links, unlinks and directory creations"
+            ),
         };
         if result < 0 {
             let error = io::Error::from_raw_os_error(-result);
@@ -1072,17 +1478,12 @@ impl DiskIo {
         user_data: u64,
         file_index: usize,
         offset: u64,
-        statx: Box<MaybeUninit<libc::statx>>,
+        statx: &MaybeUninit<libc::statx>,
+        buf: Option<Vec<u8>>,
         result: i32,
     ) {
-        let len = if result == 0 {
-            // SAFETY: a successful statx completion writes the output struct.
-            let statx = unsafe { statx.assume_init() };
-            (statx.stx_mask & libc::STATX_SIZE != 0).then_some(statx.stx_size)
-        } else {
-            None
-        };
-        self.start_read_to_end(user_data, file_index, offset, len);
+        let len = statx_len(statx, result).ok();
+        self.start_read_to_end(user_data, file_index, offset, len, buf);
     }
 
     fn start_read_to_end(
@@ -1091,6 +1492,7 @@ impl DiskIo {
         file_index: usize,
         offset: u64,
         file_len: Option<u64>,
+        buf: Option<Vec<u8>>,
     ) {
         let wanted = Self::read_to_end_len(file_len, offset);
         let token = self.files[file_index].token;
@@ -1098,7 +1500,8 @@ impl DiskIo {
         self.slab[slot] = Some(InFlight {
             file: token,
             op: InFlightOp::Read {
-                buf: self.take_buffer_with_capacity(wanted),
+                owned: buf.is_some(),
+                buf: self.read_buffer(buf, wanted),
                 offset,
                 wanted,
                 have: 0,
@@ -1108,12 +1511,80 @@ impl DiskIo {
         self.push_slot(user_data);
     }
 
+    /// The caller's buffer, cleared, else one from the pool; either with room
+    /// for `len`.
+    fn read_buffer(&mut self, owned: Option<Vec<u8>>, len: usize) -> Vec<u8> {
+        owned.map_or_else(
+            || self.take_buffer_with_capacity(len),
+            |mut buf| {
+                buf.clear();
+                buf.reserve(len);
+                buf
+            },
+        )
+    }
+
     fn read_to_end_len(file_len: Option<u64>, offset: u64) -> usize {
         file_len
             .map(|len| len.saturating_sub(offset).saturating_add(1))
             .and_then(|len| usize::try_from(len).ok())
             .unwrap_or(READ_TO_END_CHUNK)
             .max(READ_TO_END_CHUNK)
+    }
+
+    fn complete_caller_memory<F>(
+        &mut self,
+        user_data: u64,
+        file_index: usize,
+        op: InFlightOp,
+        result: i32,
+        handler: &mut F,
+    ) where
+        F: for<'a> FnMut(DiskEvent<'a>),
+    {
+        let slot = user_data as usize;
+        let file = self.files[file_index].token;
+        match op {
+            InFlightOp::ReadInto { offset, wanted, .. } if result < 0 => {
+                self.finish_op(slot, file_index);
+                let error = io::Error::from_raw_os_error(-result);
+                let op = FailedOp::Read { offset, len: wanted };
+                handler(DiskEvent::Failed { file, op, operation_id: None, error });
+            }
+            InFlightOp::ReadInto { target, offset, wanted, have } => {
+                let have = have + result as usize;
+                if result > 0 && have < wanted {
+                    let op = InFlightOp::ReadInto { target, offset, wanted, have };
+                    self.slab[slot] = Some(InFlight { file, op });
+                    self.push_slot(user_data);
+                    return;
+                }
+                self.finish_op(slot, file_index);
+                handler(DiskEvent::ReadInto { file, offset, len: have, eof: result == 0 });
+            }
+            InFlightOp::WriteFrom { offset, len, .. } if result <= 0 => {
+                self.finish_op(slot, file_index);
+                let error = if result == 0 {
+                    io::Error::from(io::ErrorKind::WriteZero)
+                } else {
+                    io::Error::from_raw_os_error(-result)
+                };
+                let op = FailedOp::Write { offset, len };
+                handler(DiskEvent::Failed { file, op, operation_id: None, error });
+            }
+            InFlightOp::WriteFrom { source, offset, len, written } => {
+                let written = written + result as usize;
+                if written < len {
+                    let op = InFlightOp::WriteFrom { source, offset, len, written };
+                    self.slab[slot] = Some(InFlight { file, op });
+                    self.push_slot(user_data);
+                    return;
+                }
+                self.finish_op(slot, file_index);
+                handler(DiskEvent::Written { file, offset, len });
+            }
+            _ => unreachable!("complete_caller_memory only receives caller-memory transfers"),
+        }
     }
 
     /// Handles a read or write completion, transparently continuing after
@@ -1131,10 +1602,21 @@ impl DiskIo {
         let slot = user_data as usize;
         let token = self.files[file_index].token;
         match op {
-            InFlightOp::Read { mut buf, offset, mut wanted, have, to_end } => {
+            InFlightOp::Read { mut buf, offset, mut wanted, have, to_end, owned } => {
                 if result < 0 {
                     self.finish_op(slot, file_index);
                     let error = io::Error::from_raw_os_error(-result);
+                    if owned {
+                        let error = Some(error);
+                        handler(DiskEvent::ReadOwned {
+                            file: token,
+                            offset,
+                            buf,
+                            eof: false,
+                            error,
+                        });
+                        return;
+                    }
                     let op = FailedOp::Read { offset, len: wanted };
                     handler(DiskEvent::Failed { file: token, op, operation_id: None, error });
                     self.recycle(buf);
@@ -1148,6 +1630,16 @@ impl DiskIo {
                 if result == 0 || (have >= wanted && !to_end) {
                     self.finish_op(slot, file_index);
                     let eof = result == 0;
+                    if owned {
+                        handler(DiskEvent::ReadOwned {
+                            file: token,
+                            offset,
+                            buf,
+                            eof,
+                            error: None,
+                        });
+                        return;
+                    }
                     handler(DiskEvent::Read { file: token, offset, payload: &buf[..have], eof });
                     self.recycle(buf);
                 } else {
@@ -1159,12 +1651,12 @@ impl DiskIo {
                     }
                     self.slab[slot] = Some(InFlight {
                         file: token,
-                        op: InFlightOp::Read { buf, offset, wanted, have, to_end },
+                        op: InFlightOp::Read { buf, offset, wanted, have, to_end, owned },
                     });
                     self.push_slot(user_data);
                 }
             }
-            InFlightOp::Write { buf, offset, written } => {
+            InFlightOp::Write { buf, offset, written, owned } => {
                 if result <= 0 {
                     self.finish_op(slot, file_index);
                     let error = if result == 0 {
@@ -1172,6 +1664,11 @@ impl DiskIo {
                     } else {
                         io::Error::from_raw_os_error(-result)
                     };
+                    if owned {
+                        let error = Some(error);
+                        handler(DiskEvent::WrittenOwned { file: token, offset, buf, error });
+                        return;
+                    }
                     let op = FailedOp::Write { offset, len: buf.len() };
                     handler(DiskEvent::Failed { file: token, op, operation_id: None, error });
                     self.recycle(buf);
@@ -1180,12 +1677,16 @@ impl DiskIo {
                 let written = written + result as usize;
                 if written >= buf.len() {
                     self.finish_op(slot, file_index);
+                    if owned {
+                        handler(DiskEvent::WrittenOwned { file: token, offset, buf, error: None });
+                        return;
+                    }
                     handler(DiskEvent::Written { file: token, offset, len: buf.len() });
                     self.recycle(buf);
                 } else {
                     self.slab[slot] = Some(InFlight {
                         file: token,
-                        op: InFlightOp::Write { buf, offset, written },
+                        op: InFlightOp::Write { buf, offset, written, owned },
                     });
                     self.push_slot(user_data);
                 }
@@ -1210,13 +1711,30 @@ impl DiskIo {
         let token = self.files[file_index].token;
         while let Some(op) = self.files[file_index].queue.pop_front() {
             self.pending_count -= 1;
+            let error = io::Error::from_raw_os_error(libc::EBADF);
             let (failed, operation_id) = match op {
+                PendingOp::Read { offset, buf: Some(mut buf), .. } |
+                PendingOp::ReadToEnd { offset, buf: Some(mut buf) } => {
+                    buf.clear();
+                    let error = Some(error);
+                    handler(DiskEvent::ReadOwned { file: token, offset, buf, eof: false, error });
+                    continue;
+                }
+                PendingOp::Write { buf, offset, owned: true } => {
+                    let error = Some(error);
+                    handler(DiskEvent::WrittenOwned { file: token, offset, buf, error });
+                    continue;
+                }
+                PendingOp::WriteFrom { offset, len, .. } => (FailedOp::Write { offset, len }, None),
+                PendingOp::FileLen => (FailedOp::FileLen, None),
                 PendingOp::Open { .. } => (FailedOp::Open, None),
-                PendingOp::Read { offset, len, .. } => (FailedOp::Read { offset, len }, None),
-                PendingOp::ReadToEnd { offset } => {
+                PendingOp::Read { offset, len, .. } | PendingOp::ReadInto { offset, len, .. } => {
+                    (FailedOp::Read { offset, len }, None)
+                }
+                PendingOp::ReadToEnd { offset, .. } => {
                     (FailedOp::Read { offset, len: READ_TO_END_CHUNK }, None)
                 }
-                PendingOp::Write { buf, offset } => {
+                PendingOp::Write { buf, offset, .. } => {
                     let len = buf.len();
                     self.recycle(buf);
                     (FailedOp::Write { offset, len }, None)
@@ -1228,9 +1746,11 @@ impl DiskIo {
                 PendingOp::Rename { operation_id, .. } => (FailedOp::Rename, Some(operation_id)),
                 PendingOp::Link { operation_id, .. } => (FailedOp::Link, Some(operation_id)),
                 PendingOp::Unlink { operation_id, .. } => (FailedOp::Unlink, Some(operation_id)),
+                PendingOp::CreateDir { operation_id, .. } => {
+                    (FailedOp::CreateDir, Some(operation_id))
+                }
                 PendingOp::Close => (FailedOp::Close, None),
             };
-            let error = io::Error::from_raw_os_error(libc::EBADF);
             handler(DiskEvent::Failed { file: token, op: failed, operation_id, error });
         }
     }
@@ -1244,22 +1764,49 @@ impl DiskIo {
     }
 }
 
+fn statx_len(statx: &MaybeUninit<libc::statx>, result: i32) -> io::Result<u64> {
+    if result < 0 {
+        return Err(io::Error::from_raw_os_error(-result));
+    }
+    // SAFETY: a successful statx completion writes the output struct.
+    let statx = unsafe { statx.assume_init_ref() };
+    if statx.stx_mask & libc::STATX_SIZE == 0 {
+        return Err(io::Error::other("statx returned no size"));
+    }
+    Ok(statx.stx_size)
+}
+
+fn c_path(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a nul byte"))
+}
+
+/// Readable while completions wait to be reaped: the ring's descriptor;
+/// without `io_uring` an eventfd; where only truncates run on worker threads,
+/// an epoll descriptor watching both.
+impl AsRawFd for DiskIo {
+    fn as_raw_fd(&self) -> RawFd {
+        self.backend.as_raw_fd()
+    }
+}
+
 impl Drop for DiskIo {
     fn drop(&mut self) {
-        // Stalled continuations were never handed to the kernel; free them
-        // directly.
+        // Stalled continuations, and operations the backend never handed on,
+        // are freed directly.
+        self.backend.take_unsubmitted(&mut self.stalled);
         for user_data in std::mem::take(&mut self.stalled) {
             if self.slab[user_data as usize].take().is_some() {
                 self.in_flight_count -= 1;
             }
         }
-        // The kernel writes into slab-owned buffers, so wait for every
-        // operation it has seen. Regular-file operations always complete;
+        // The kernel or a worker writes into slab-owned buffers, so wait for
+        // every operation handed on. Regular-file operations always complete;
         // this is bounded by device latency.
         while self.in_flight_count > 0 {
             let mut completions = std::mem::take(&mut self.completions);
             completions.clear();
-            completions.extend(self.ring.completion().map(|cqe| (cqe.user_data(), cqe.result())));
+            self.backend.reap(&mut completions);
             for &(user_data, _) in &completions {
                 let Some(entry) = self.slab[user_data as usize].take() else { continue };
                 self.in_flight_count -= 1;
@@ -1273,13 +1820,18 @@ impl Drop for DiskIo {
             if self.in_flight_count == 0 {
                 break;
             }
-            match self.ring.submit_and_wait(1) {
-                Ok(_) => {}
+            match self.backend.wait() {
+                Ok(()) => {}
                 Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
                 Err(err) => {
-                    warn!(?err, "couldn't drain the disk io ring; leaking in-flight buffers");
+                    warn!(
+                        ?err,
+                        "couldn't drain disk io; leaking in-flight buffers and descriptors"
+                    );
                     std::mem::forget(std::mem::take(&mut self.slab));
-                    break;
+                    // A worker may still use a descriptor by its number,
+                    // which closing would free for reuse.
+                    return;
                 }
             }
         }
@@ -1296,15 +1848,38 @@ impl Drop for DiskIo {
 #[cfg(test)]
 mod tests {
     use std::{
+        ffi::CString,
         fs,
-        os::fd::IntoRawFd,
+        os::{
+            fd::{AsRawFd, IntoRawFd},
+            unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        },
+        path::PathBuf,
+        sync::mpsc,
         time::{Duration as StdDuration, Instant as StdInstant},
     };
 
     use super::{
-        DiskConfig, DiskEvent, DiskIo, FailedOp, FileToken, OpenOptions, OperationId,
-        READ_TO_END_CHUNK,
+        Backend, DiskConfig, DiskEvent, DiskIo, FailedOp, FileToken, OpenOptions, OperationId,
+        READ_TO_END_CHUNK, emulation::WORKER_NAME_PREFIX, pin_io_workers,
     };
+
+    /// One constructor per backend; a failing test's captured output names
+    /// the backend it ran on.
+    const BACKENDS: [fn(DiskConfig) -> DiskIo; 3] = [
+        |config| {
+            println!("backend: DiskIo::new");
+            DiskIo::new(config).unwrap()
+        },
+        |config| {
+            println!("backend: emulated");
+            DiskIo::emulated(config).unwrap()
+        },
+        |config| {
+            println!("backend: hybrid");
+            DiskIo::hybrid(config).unwrap()
+        },
+    ];
 
     fn overwrite() -> OpenOptions {
         OpenOptions::new().write(true).create(true).truncate(true)
@@ -1315,11 +1890,16 @@ mod tests {
         Opened(FileToken),
         Read { file: FileToken, offset: u64, payload: Vec<u8>, eof: bool },
         Written { file: FileToken, offset: u64, len: usize },
+        ReadOwned { file: FileToken, offset: u64, payload: Vec<u8>, eof: bool, failed: bool },
+        WrittenOwned { file: FileToken, offset: u64, len: usize, failed: bool },
+        FileLen { file: FileToken, len: u64 },
+        ReadInto { file: FileToken, offset: u64, len: usize, eof: bool },
         Synced(FileToken, OperationId),
         Truncated { file: FileToken, len: u64, operation_id: OperationId },
         Renamed { file: FileToken, operation_id: OperationId },
         Linked { file: FileToken, operation_id: OperationId },
         Unlinked { file: FileToken, operation_id: OperationId },
+        DirectoryCreated { file: FileToken, operation_id: OperationId },
         Closed(FileToken),
         Failed { file: FileToken, op: FailedOp, operation_id: Option<OperationId> },
     }
@@ -1332,6 +1912,16 @@ mod tests {
                     Self::Read { file, offset, payload: payload.to_vec(), eof }
                 }
                 DiskEvent::Written { file, offset, len } => Self::Written { file, offset, len },
+                DiskEvent::ReadOwned { file, offset, buf, eof, error } => {
+                    Self::ReadOwned { file, offset, payload: buf, eof, failed: error.is_some() }
+                }
+                DiskEvent::WrittenOwned { file, offset, buf, error } => {
+                    Self::WrittenOwned { file, offset, len: buf.len(), failed: error.is_some() }
+                }
+                DiskEvent::FileLen { file, len } => Self::FileLen { file, len },
+                DiskEvent::ReadInto { file, offset, len, eof } => {
+                    Self::ReadInto { file, offset, len, eof }
+                }
                 DiskEvent::Synced { file, operation_id } => Self::Synced(file, operation_id),
                 DiskEvent::Truncated { file, len, operation_id } => {
                     Self::Truncated { file, len, operation_id }
@@ -1339,6 +1929,9 @@ mod tests {
                 DiskEvent::Renamed { file, operation_id } => Self::Renamed { file, operation_id },
                 DiskEvent::Linked { file, operation_id } => Self::Linked { file, operation_id },
                 DiskEvent::Unlinked { file, operation_id } => Self::Unlinked { file, operation_id },
+                DiskEvent::DirectoryCreated { file, operation_id } => {
+                    Self::DirectoryCreated { file, operation_id }
+                }
                 DiskEvent::Closed { file } => Self::Closed(file),
                 DiskEvent::Failed { file, op, operation_id, .. } => {
                     Self::Failed { file, op, operation_id }
@@ -1355,56 +1948,74 @@ mod tests {
         }
     }
 
+    /// Whether `disk`'s descriptor is readable within `timeout_ms`.
+    fn readable(disk: &DiskIo, timeout_ms: i32) -> bool {
+        let mut fd = libc::pollfd { fd: disk.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: `fd` outlives the call and the count is one.
+        unsafe { libc::poll(&raw mut fd, 1, timeout_ms) == 1 }
+    }
+
     #[test]
     fn writes_sync_and_close_before_the_first_poll() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log.bin");
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, overwrite()).unwrap();
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"alpha")));
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"beta")));
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"gamma")));
-        let sync_id = disk.sync_all(file).unwrap();
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("log.bin");
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, overwrite()).unwrap();
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"alpha")));
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"beta")));
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"gamma")));
+            let sync_id = disk.sync_all(file).unwrap();
+            assert!(disk.close(file));
+            disk.submit();
+            assert!(readable(&disk, 5_000), "a completion waits");
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
 
-        assert_eq!(events[0], Ev::Opened(file));
-        let synced_at =
-            events.iter().position(|event| *event == Ev::Synced(file, sync_id)).unwrap();
-        for (offset, len) in [(0, 5), (5, 4), (9, 5)] {
-            let written = Ev::Written { file, offset, len };
-            let written_at = events.iter().position(|event| *event == written).unwrap();
-            assert!(written_at < synced_at, "sync must complete after writes: {events:?}");
+            assert_eq!(events[0], Ev::Opened(file));
+            let synced_at =
+                events.iter().position(|event| *event == Ev::Synced(file, sync_id)).unwrap();
+            for (offset, len) in [(0, 5), (5, 4), (9, 5)] {
+                let written = Ev::Written { file, offset, len };
+                let written_at = events.iter().position(|event| *event == written).unwrap();
+                assert!(written_at < synced_at, "sync must complete after writes: {events:?}");
+            }
+            assert_eq!(*events.last().unwrap(), Ev::Closed(file));
+            assert!(disk.is_idle());
+            assert!(!readable(&disk, 0), "idle yet readable");
+            assert_eq!(fs::read(&path).unwrap(), b"alphabetagamma");
         }
-        assert_eq!(*events.last().unwrap(), Ev::Closed(file));
-        assert!(disk.is_idle());
-        assert_eq!(fs::read(&path).unwrap(), b"alphabetagamma");
     }
 
     #[test]
     fn reads_report_payload_and_eof() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data.bin");
-        fs::write(&path, b"0123456789").unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
-        assert!(!disk.read_at(file, 0, 0));
-        assert!(disk.read_at(file, 0, 10));
-        assert!(disk.read_at(file, 4, 100));
-        assert!(disk.read_at(file, 10, 3));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("data.bin");
+            fs::write(&path, b"0123456789").unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
+            assert!(!disk.read_at(file, 0, 0));
+            assert!(disk.read_at(file, 0, 10));
+            assert!(disk.read_at(file, 4, 100));
+            assert!(disk.read_at(file, 10, 3));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| {
-            events.iter().filter(|event| matches!(event, Ev::Read { .. })).count() == 3
-        });
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| {
+                events.iter().filter(|event| matches!(event, Ev::Read { .. })).count() == 3
+            });
 
-        let read =
-            |offset, payload: &[u8], eof| Ev::Read { file, offset, payload: payload.to_vec(), eof };
-        assert!(events.contains(&read(0, b"0123456789", false)));
-        assert!(events.contains(&read(4, b"456789", true)));
-        assert!(events.contains(&read(10, b"", true)));
+            let read = |offset, payload: &[u8], eof| Ev::Read {
+                file,
+                offset,
+                payload: payload.to_vec(),
+                eof,
+            };
+            assert!(events.contains(&read(0, b"0123456789", false)));
+            assert!(events.contains(&read(4, b"456789", true)));
+            assert!(events.contains(&read(10, b"", true)));
+        }
     }
 
     #[test]
@@ -1418,301 +2029,468 @@ mod tests {
 
     #[test]
     fn read_to_end_returns_full_contents_from_a_static_large_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("grown.bin");
-        let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
-        fs::write(&path, &data).unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
-        assert!(disk.read_to_end(file, 0));
-        assert!(disk.read_to_end(file, 199_990));
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("grown.bin");
+            let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+            fs::write(&path, &data).unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
+            assert!(disk.read_to_end(file, 0));
+            assert!(disk.read_to_end(file, 199_990));
+            assert!(disk.close(file));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
-        assert!(events.contains(&Ev::Read { file, offset: 0, payload: data.clone(), eof: true }));
-        assert!(events.contains(&Ev::Read {
-            file,
-            offset: 199_990,
-            payload: data[199_990..].to_vec(),
-            eof: true,
-        }));
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            assert!(events.contains(&Ev::Read {
+                file,
+                offset: 0,
+                payload: data.clone(),
+                eof: true
+            }));
+            assert!(events.contains(&Ev::Read {
+                file,
+                offset: 199_990,
+                payload: data[199_990..].to_vec(),
+                eof: true,
+            }));
+        }
     }
 
     #[test]
     fn read_to_end_grows_after_a_stale_statx_hint() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("grown.bin");
-        let data: Vec<u8> = (0..READ_TO_END_CHUNK * 3).map(|i| i as u8).collect();
-        fs::write(&path, &data).unwrap();
-        let mut disk = DiskIo::default();
-        let file = FileToken(0);
-        disk.files.push(super::File {
-            token: file,
-            path: path.clone(),
-            fd: Some(fs::File::open(&path).unwrap().into_raw_fd()),
-            closing: false,
-            write_cursor: 0,
-            in_flight: 1,
-            exclusive_in_flight: false,
-            queue: std::collections::VecDeque::new(),
-        });
-        disk.slab.push(None);
-        disk.in_flight_count = 1;
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("grown.bin");
+            let data: Vec<u8> = (0..READ_TO_END_CHUNK * 3).map(|i| i as u8).collect();
+            fs::write(&path, &data).unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = FileToken(0);
+            disk.files.push(super::File {
+                token: file,
+                path: path.clone(),
+                fd: Some(fs::File::open(&path).unwrap().into_raw_fd()),
+                closing: false,
+                write_cursor: 0,
+                in_flight: 1,
+                exclusive_in_flight: false,
+                queue: std::collections::VecDeque::new(),
+            });
+            disk.slab.push(None);
+            disk.in_flight_count = 1;
 
-        // Start from a deliberately stale size captured before the file grew.
-        disk.start_read_to_end(0, 0, 0, Some(READ_TO_END_CHUNK as u64));
+            // Start from a deliberately stale size captured before the file grew.
+            disk.start_read_to_end(0, 0, 0, Some(READ_TO_END_CHUNK as u64), None);
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| {
-            events.iter().any(|event| matches!(event, Ev::Read { .. }))
-        });
-        assert!(events.contains(&Ev::Read { file, offset: 0, payload: data, eof: true }));
-        assert!(disk.is_idle());
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| {
+                events.iter().any(|event| matches!(event, Ev::Read { .. }))
+            });
+            assert!(events.contains(&Ev::Read { file, offset: 0, payload: data, eof: true }));
+            assert!(disk.is_idle());
+        }
     }
 
     #[test]
     fn read_to_end_of_an_empty_file_is_empty_and_eof() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("empty.bin");
-        fs::write(&path, b"").unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
-        assert!(disk.read_to_end(file, 0));
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| {
-            events.iter().any(|event| matches!(event, Ev::Read { .. }))
-        });
-        assert!(events.contains(&Ev::Read { file, offset: 0, payload: Vec::new(), eof: true }));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("empty.bin");
+            fs::write(&path, b"").unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
+            assert!(disk.read_to_end(file, 0));
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| {
+                events.iter().any(|event| matches!(event, Ev::Read { .. }))
+            });
+            assert!(events.contains(&Ev::Read { file, offset: 0, payload: Vec::new(), eof: true }));
+        }
     }
 
     #[test]
     fn failed_open_fails_queued_ops_and_retires_the_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing").join("file.bin");
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, overwrite()).unwrap();
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"data")));
-        let sync_id = disk.sync_data(file).unwrap();
-        let truncate_id = disk.truncate(file, 2).unwrap();
-        let rename_id = disk.rename(file, dir.path().join("renamed.bin")).unwrap().unwrap();
-        let link_id = disk.link(file, dir.path().join("linked.bin")).unwrap().unwrap();
-        let unlink_id = disk.unlink(file, dir.path().join("gone.bin")).unwrap().unwrap();
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("missing").join("file.bin");
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, overwrite()).unwrap();
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"data")));
+            let sync_id = disk.sync_data(file).unwrap();
+            let truncate_id = disk.truncate(file, 2).unwrap();
+            let rename_id = disk.rename(file, dir.path().join("renamed.bin")).unwrap().unwrap();
+            let link_id = disk.link(file, dir.path().join("linked.bin")).unwrap().unwrap();
+            let unlink_id = disk.unlink(file, dir.path().join("gone.bin")).unwrap().unwrap();
+            assert!(disk.close(file));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.len() >= 8);
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.len() >= 8);
 
-        assert_eq!(events, vec![
-            Ev::Failed { file, op: FailedOp::Open, operation_id: None },
-            Ev::Failed { file, op: FailedOp::Write { offset: 0, len: 4 }, operation_id: None },
-            Ev::Failed { file, op: FailedOp::Sync, operation_id: Some(sync_id) },
-            Ev::Failed { file, op: FailedOp::Truncate { len: 2 }, operation_id: Some(truncate_id) },
-            Ev::Failed { file, op: FailedOp::Rename, operation_id: Some(rename_id) },
-            Ev::Failed { file, op: FailedOp::Link, operation_id: Some(link_id) },
-            Ev::Failed { file, op: FailedOp::Unlink, operation_id: Some(unlink_id) },
-            Ev::Failed { file, op: FailedOp::Close, operation_id: None },
-        ]);
-        assert!(!disk.write_with(file, |buf| buf.push(1)));
-        assert!(disk.is_idle());
+            assert_eq!(events, vec![
+                Ev::Failed { file, op: FailedOp::Open, operation_id: None },
+                Ev::Failed { file, op: FailedOp::Write { offset: 0, len: 4 }, operation_id: None },
+                Ev::Failed { file, op: FailedOp::Sync, operation_id: Some(sync_id) },
+                Ev::Failed {
+                    file,
+                    op: FailedOp::Truncate { len: 2 },
+                    operation_id: Some(truncate_id),
+                },
+                Ev::Failed { file, op: FailedOp::Rename, operation_id: Some(rename_id) },
+                Ev::Failed { file, op: FailedOp::Link, operation_id: Some(link_id) },
+                Ev::Failed { file, op: FailedOp::Unlink, operation_id: Some(unlink_id) },
+                Ev::Failed { file, op: FailedOp::Close, operation_id: None },
+            ]);
+            assert!(!disk.write_with(file, |buf| buf.push(1)));
+            assert!(disk.is_idle());
+        }
     }
 
     #[test]
     fn barriers_order_overlapping_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("patched.bin");
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, overwrite()).unwrap();
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"aaaa")));
-        disk.sync_all(file).unwrap();
-        assert!(disk.write_at_with(file, 1, |buf| buf.extend_from_slice(b"bb")));
-        disk.sync_data(file).unwrap();
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"cccc")));
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("patched.bin");
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, overwrite()).unwrap();
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"aaaa")));
+            disk.sync_all(file).unwrap();
+            assert!(disk.write_at_with(file, 1, |buf| buf.extend_from_slice(b"bb")));
+            disk.sync_data(file).unwrap();
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"cccc")));
+            assert!(disk.close(file));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
-        assert_eq!(fs::read(&path).unwrap(), b"abbacccc");
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            assert_eq!(fs::read(&path).unwrap(), b"abbacccc");
+        }
     }
 
     #[test]
     fn sync_echoes_returned_operation_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut disk = DiskIo::default();
-        let mut seen_ids = std::collections::HashSet::new();
-        let mut events = Vec::new();
-        for _ in 0..3 {
-            let first = disk.open(dir.path().join("first.bin"), overwrite()).unwrap();
-            let second = disk.open(dir.path().join("second.bin"), overwrite()).unwrap();
-            assert!(disk.write_with(first, |buf| buf.extend_from_slice(b"durable")));
-            let first_id = disk.sync_data(first).unwrap();
-            let second_id = disk.sync_all(second).unwrap();
-            for id in [first_id, second_id] {
-                assert!(seen_ids.insert(id), "operation IDs must not be reused");
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut disk = new(DiskConfig::default());
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                let first = disk.open(dir.path().join("first.bin"), overwrite()).unwrap();
+                let second = disk.open(dir.path().join("second.bin"), overwrite()).unwrap();
+                assert!(disk.write_with(first, |buf| buf.extend_from_slice(b"durable")));
+                let first_id = disk.sync_data(first).unwrap();
+                let second_id = disk.sync_all(second).unwrap();
+                for id in [first_id, second_id] {
+                    assert!(seen_ids.insert(id), "operation IDs must not be reused");
+                }
+                assert!(disk.close(first));
+                assert!(disk.close(second));
+                drive(&mut disk, &mut events, |events| {
+                    events.contains(&Ev::Closed(first)) && events.contains(&Ev::Closed(second))
+                });
+                assert!(events.contains(&Ev::Synced(first, first_id)));
+                assert!(events.contains(&Ev::Synced(second, second_id)));
             }
-            assert!(disk.close(first));
-            assert!(disk.close(second));
-            drive(&mut disk, &mut events, |events| {
-                events.contains(&Ev::Closed(first)) && events.contains(&Ev::Closed(second))
-            });
-            assert!(events.contains(&Ev::Synced(first, first_id)));
-            assert!(events.contains(&Ev::Synced(second, second_id)));
         }
     }
 
     #[test]
     fn failed_operations_echo_returned_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("original.bin");
-        fs::write(&path, b"unchanged").unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
-        let truncate_id = disk.truncate(file, 0).unwrap();
-        let rename_id = disk.rename(file, dir.path().join("missing/file.bin")).unwrap().unwrap();
-        assert_ne!(truncate_id, rename_id);
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("original.bin");
+            fs::write(&path, b"unchanged").unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
+            let truncate_id = disk.truncate(file, 0).unwrap();
+            let rename_id =
+                disk.rename(file, dir.path().join("missing/file.bin")).unwrap().unwrap();
+            assert_ne!(truncate_id, rename_id);
+            assert!(disk.close(file));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
-        assert_eq!(events, vec![
-            Ev::Opened(file),
-            Ev::Failed { file, op: FailedOp::Truncate { len: 0 }, operation_id: Some(truncate_id) },
-            Ev::Failed { file, op: FailedOp::Rename, operation_id: Some(rename_id) },
-            Ev::Closed(file),
-        ]);
-        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            assert_eq!(events, vec![
+                Ev::Opened(file),
+                Ev::Failed {
+                    file,
+                    op: FailedOp::Truncate { len: 0 },
+                    operation_id: Some(truncate_id),
+                },
+                Ev::Failed { file, op: FailedOp::Rename, operation_id: Some(rename_id) },
+                Ev::Closed(file),
+            ]);
+            assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        }
     }
 
     #[test]
     fn truncate_blocks_later_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("repaired.bin");
-        fs::write(&path, b"valid-torn-tail").unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, OpenOptions::new().read(true).write(true)).unwrap();
-        assert!(disk.set_write_cursor(file, 5));
-        let operation_id = disk.truncate(file, 5).unwrap();
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"-next")));
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("repaired.bin");
+            fs::write(&path, b"valid-torn-tail").unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true).write(true)).unwrap();
+            assert!(disk.set_write_cursor(file, 5));
+            let operation_id = disk.truncate(file, 5).unwrap();
+            assert!(disk.file_len(file));
+            disk.sync_data(file).unwrap();
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"-next")));
+            assert!(disk.close(file));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
 
-        let truncated = Ev::Truncated { file, len: 5, operation_id };
-        let truncated_at = events.iter().position(|event| *event == truncated).unwrap();
-        let written = Ev::Written { file, offset: 5, len: 5 };
-        let written_at = events.iter().position(|event| *event == written).unwrap();
-        assert!(truncated_at < written_at, "write completed before truncate: {events:?}");
-        assert_eq!(fs::read(&path).unwrap(), b"valid-next");
+            let truncated = Ev::Truncated { file, len: 5, operation_id };
+            let truncated_at = events.iter().position(|event| *event == truncated).unwrap();
+            let written = Ev::Written { file, offset: 5, len: 5 };
+            let written_at = events.iter().position(|event| *event == written).unwrap();
+            assert!(truncated_at < written_at, "write completed before truncate: {events:?}");
+            assert!(events.contains(&Ev::FileLen { file, len: 5 }), "{events:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"valid-next");
+        }
+    }
+
+    /// A truncate's completion makes the descriptor readable when nothing
+    /// else is in flight, including where truncates run on worker threads.
+    #[test]
+    fn lone_truncate_makes_the_descriptor_readable() {
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("repaired.bin");
+            fs::write(&path, b"valid-torn-tail").unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().write(true)).unwrap();
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Opened(file)));
+            let operation_id = disk.truncate(file, 5).unwrap();
+            disk.submit();
+            assert!(readable(&disk, 5_000), "a completion waits");
+
+            let truncated = Ev::Truncated { file, len: 5, operation_id };
+            drive(&mut disk, &mut events, |events| events.contains(&truncated));
+            assert!(disk.is_idle());
+            assert!(!readable(&disk, 0), "idle yet readable");
+            assert_eq!(fs::read(&path).unwrap(), b"valid");
+        }
     }
 
     #[test]
     fn rename_then_directory_sync_reports_operation_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("wal.tmp");
-        let destination = dir.path().join("wal");
-        let mut disk = DiskIo::default();
-        let file = disk.open(&source, overwrite()).unwrap();
-        let directory = disk.open_directory(dir.path()).unwrap();
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"complete")));
-        disk.sync_data(file).unwrap();
-        let rename_id = disk.rename(file, &destination).unwrap().unwrap();
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("wal.tmp");
+            let destination = dir.path().join("wal");
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&source, overwrite()).unwrap();
+            let directory = disk.open_directory(dir.path()).unwrap();
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"complete")));
+            disk.sync_data(file).unwrap();
+            let rename_id = disk.rename(file, &destination).unwrap().unwrap();
+            assert!(disk.close(file));
 
-        let mut events = Vec::new();
-        let renamed = Ev::Renamed { file, operation_id: rename_id };
-        drive(&mut disk, &mut events, |events| events.contains(&renamed));
-        assert!(!source.exists());
-        assert_eq!(fs::read(&destination).unwrap(), b"complete");
+            let mut events = Vec::new();
+            let renamed = Ev::Renamed { file, operation_id: rename_id };
+            drive(&mut disk, &mut events, |events| events.contains(&renamed));
+            assert!(!source.exists());
+            assert_eq!(fs::read(&destination).unwrap(), b"complete");
 
-        let directory_sync_id = disk.sync_all(directory).unwrap();
-        assert!(disk.close(directory));
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(directory)));
-        assert!(events.contains(&Ev::Synced(directory, directory_sync_id)));
-        assert!(disk.is_idle());
+            let directory_sync_id = disk.sync_all(directory).unwrap();
+            assert!(disk.close(directory));
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(directory)));
+            assert!(events.contains(&Ev::Synced(directory, directory_sync_id)));
+            assert!(disk.is_idle());
+        }
+    }
+
+    #[test]
+    fn file_len_and_transfers_through_caller_memory() {
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("payload.bin");
+            fs::write(&path, b"0123456789").unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
+            assert!(disk.file_len(file));
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::FileLen { file, len: 10 }));
+
+            let mut target = [0u8; 12];
+            // SAFETY: `target` outlives the completion and is untouched until it.
+            assert!(unsafe { disk.read_at_into(file, 2, target.as_mut_ptr(), 12) });
+            let read = Ev::ReadInto { file, offset: 2, len: 8, eof: true };
+            drive(&mut disk, &mut events, |events| events.contains(&read));
+            assert_eq!(&target[..8], b"23456789");
+
+            let written = dir.path().join("written.bin");
+            let file = disk.open(dir.path(), OpenOptions::new().write(true).tmpfile(true)).unwrap();
+            let source = *b"payload";
+            // SAFETY: `source` outlives the completion and is unchanged until it.
+            assert!(unsafe { disk.write_at_from(file, 0, source.as_ptr(), source.len()) });
+            let linked =
+                Ev::Linked { file, operation_id: disk.link(file, &written).unwrap().unwrap() };
+            drive(&mut disk, &mut events, |events| events.contains(&linked));
+            assert!(events.contains(&Ev::Written { file, offset: 0, len: 7 }));
+            assert_eq!(fs::read(&written).unwrap(), b"payload");
+        }
+    }
+
+    #[test]
+    fn path_rename_and_directory_removal_order_on_a_directory_token() {
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("staged.bin");
+            let made = dir.path().join("made");
+            let destination = made.join("final.bin");
+            let empty = dir.path().join("group");
+            fs::write(&source, b"block").unwrap();
+            fs::create_dir(&empty).unwrap();
+            let mut disk = new(DiskConfig::default());
+            let directory = disk.open_directory(dir.path()).unwrap();
+            let create_id = disk.create_dir(directory, &made).unwrap().unwrap();
+            let rename_id = disk.rename_path(directory, &source, &destination).unwrap().unwrap();
+            let remove_id = disk.remove_dir(directory, &empty).unwrap().unwrap();
+            let missing_id = disk.remove_dir(directory, &empty).unwrap().unwrap();
+            assert!(disk.close(directory));
+
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(directory)));
+            let created = Ev::DirectoryCreated { file: directory, operation_id: create_id };
+            let renamed = Ev::Renamed { file: directory, operation_id: rename_id };
+            let removed = Ev::Unlinked { file: directory, operation_id: remove_id };
+            let missing = Ev::Failed {
+                file: directory,
+                op: FailedOp::Unlink,
+                operation_id: Some(missing_id),
+            };
+            let at = |event: &Ev| events.iter().position(|e| e == event).unwrap();
+            assert!(
+                at(&created) < at(&renamed) &&
+                    at(&renamed) < at(&removed) &&
+                    at(&removed) < at(&missing),
+                "{events:?}"
+            );
+            assert!(!source.exists());
+            assert_eq!(fs::read(&destination).unwrap(), b"block");
+            assert!(!empty.exists());
+        }
     }
 
     #[test]
     fn cursor_can_append_to_an_existing_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("existing.bin");
-        fs::write(&path, b"0123").unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(&path, OpenOptions::new().read(true).write(true)).unwrap();
-        assert!(disk.set_write_cursor(file, 4));
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"45")));
-        assert!(disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("existing.bin");
+            fs::write(&path, b"0123").unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true).write(true)).unwrap();
+            assert!(disk.set_write_cursor(file, 4));
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"45")));
+            assert!(disk.close(file));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
-        assert_eq!(fs::read(&path).unwrap(), b"012345");
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            assert_eq!(fs::read(&path).unwrap(), b"012345");
+        }
     }
 
     #[test]
     fn tiny_ring_applies_backpressure_without_losing_ops() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("burst.bin");
-        let config = DiskConfig { ring_entries: 2, max_in_flight: 2, ..DiskConfig::default() };
-        let mut disk = DiskIo::new(config).unwrap();
-        let file = disk.open(&path, overwrite()).unwrap();
-        let mut expected = Vec::new();
-        for value in 0..64u8 {
-            assert!(disk.write_with(file, |buf| buf.extend_from_slice(&[value; 8])));
-            expected.extend_from_slice(&[value; 8]);
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("burst.bin");
+            let mut disk =
+                new(DiskConfig { ring_entries: 2, max_in_flight: 2, ..DiskConfig::default() });
+            let file = disk.open(&path, overwrite()).unwrap();
+            let mut expected = Vec::new();
+            for value in 0..64u8 {
+                assert!(disk.write_with(file, |buf| buf.extend_from_slice(&[value; 8])));
+                expected.extend_from_slice(&[value; 8]);
+            }
+            assert!(disk.close(file));
+
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+
+            let written = events.iter().filter(|event| matches!(event, Ev::Written { .. })).count();
+            assert_eq!(written, 64);
+            assert!(disk.is_idle());
+            assert_eq!(fs::read(&path).unwrap(), expected);
         }
-        assert!(disk.close(file));
+    }
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+    /// `ring_entries` bounds how many operations are handed on per
+    /// `poll_with` call, including reads the page cache serves on the
+    /// calling thread.
+    #[test]
+    fn ring_entries_bounds_operations_handed_on_per_poll() {
+        fn reads(events: &[Ev]) -> usize {
+            events.iter().filter(|event| matches!(event, Ev::Read { .. })).count()
+        }
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("warm.bin");
+            fs::write(&path, [7u8; 64]).unwrap();
+            let mut disk = new(DiskConfig { ring_entries: 1, ..DiskConfig::default() });
+            let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Opened(file)));
+            for offset in [0, 16, 32, 48] {
+                assert!(disk.read_at(file, offset, 16));
+            }
 
-        let written = events.iter().filter(|event| matches!(event, Ev::Written { .. })).count();
-        assert_eq!(written, 64);
-        assert!(disk.is_idle());
-        assert_eq!(fs::read(&path).unwrap(), expected);
+            events.clear();
+            disk.poll_with(|event| events.push(Ev::from(event)));
+            assert!(reads(&events) <= 1, "{events:?}");
+            drive(&mut disk, &mut events, |events| reads(events) == 4);
+        }
     }
 
     #[test]
     fn closing_unknown_and_empty_submissions_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(dir.path().join("a.bin"), overwrite()).unwrap();
-        assert!(!disk.write_with(file, |_| {}));
-        assert!(disk.close(file));
-        assert!(!disk.write_with(file, |buf| buf.push(1)));
-        assert!(!disk.write_at_with(file, 0, |buf| buf.push(1)));
-        assert!(!disk.read_at(file, 0, 1));
-        assert!(!disk.read_to_end(file, 0));
-        for token in [file, FileToken(usize::MAX)] {
-            assert!(disk.sync_all(token).is_none());
-            assert!(disk.sync_data(token).is_none());
-            assert!(disk.truncate(token, 0).is_none());
-            assert!(disk.rename(token, dir.path().join("unused.bin")).unwrap().is_none());
-        }
-        assert!(!disk.set_write_cursor(file, 0));
-        assert!(!disk.close(file));
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(dir.path().join("a.bin"), overwrite()).unwrap();
+            assert!(!disk.write_with(file, |_| {}));
+            assert!(disk.close(file));
+            assert!(!disk.write_with(file, |buf| buf.push(1)));
+            assert!(!disk.write_at_with(file, 0, |buf| buf.push(1)));
+            assert!(!disk.read_at(file, 0, 1));
+            assert!(!disk.read_to_end(file, 0));
+            for token in [file, FileToken(usize::MAX)] {
+                assert!(disk.sync_all(token).is_none());
+                assert!(disk.sync_data(token).is_none());
+                assert!(disk.truncate(token, 0).is_none());
+                assert!(disk.rename(token, dir.path().join("unused.bin")).unwrap().is_none());
+            }
+            assert!(!disk.set_write_cursor(file, 0));
+            assert!(!disk.close(file));
 
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
-        assert!(!disk.write_with(file, |buf| buf.push(1)), "retired tokens are rejected");
-        assert!(disk.sync_all(file).is_none());
-        assert!(disk.sync_data(file).is_none());
-        assert!(disk.truncate(file, 0).is_none());
-        assert!(disk.rename(file, dir.path().join("unused.bin")).unwrap().is_none());
-        assert!(disk.is_idle());
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            assert!(!disk.write_with(file, |buf| buf.push(1)), "retired tokens are rejected");
+            assert!(disk.sync_all(file).is_none());
+            assert!(disk.sync_data(file).is_none());
+            assert!(disk.truncate(file, 0).is_none());
+            assert!(disk.rename(file, dir.path().join("unused.bin")).unwrap().is_none());
+            assert!(disk.is_idle());
+        }
     }
 
     #[test]
     fn rename_rejects_invalid_paths_without_queueing() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut disk = DiskIo::default();
-        let file = disk.open(dir.path().join("original.bin"), overwrite()).unwrap();
-        let error = disk.rename(file, "invalid\0path").unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(disk.close(file));
-        let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
-        assert_eq!(events, vec![Ev::Opened(file), Ev::Closed(file)]);
-        assert!(disk.is_idle());
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut disk = new(DiskConfig::default());
+            let file = disk.open(dir.path().join("original.bin"), overwrite()).unwrap();
+            let error = disk.rename(file, "invalid\0path").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(disk.close(file));
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Closed(file)));
+            assert_eq!(events, vec![Ev::Opened(file), Ev::Closed(file)]);
+            assert!(disk.is_idle());
+        }
     }
 
     #[test]
@@ -1726,18 +2504,344 @@ mod tests {
         assert_eq!(create_without_write.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 
+    fn fifo(path: PathBuf) -> PathBuf {
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a nul-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        path
+    }
+
+    /// Drop waits for operations handed on and frees those it never handed
+    /// on, without hanging.
     #[test]
     fn drop_waits_for_submitted_writes() {
+        for new in BACKENDS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dropped.bin");
+            let payload = vec![7u8; 1 << 20];
+            let mut disk = new(DiskConfig::default());
+            // Readable, so the emulation can serve the read below from the
+            // page cache and must also free inline completions.
+            let file = disk.open(&path, overwrite().read(true)).unwrap();
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Opened(file)));
+            assert!(disk.write_with(file, |buf| buf.extend_from_slice(&payload)));
+            disk.poll_with(|_| {});
+            // Reaches private state: only a continuation pushed after the last
+            // submission is still unsubmitted at drop, and no public call
+            // leaves one behind deterministically.
+            let slot = disk.slab.len();
+            disk.slab.push(None);
+            disk.files[0].in_flight += 1;
+            disk.in_flight_count += 1;
+            disk.start_read_to_end(slot as u64, 0, 0, None, None);
+            let (dropped, done) = mpsc::channel();
+            std::thread::spawn(move || {
+                drop(disk);
+                dropped.send(()).unwrap();
+            });
+            done.recv_timeout(StdDuration::from_secs(5)).expect("drop hung");
+            assert_eq!(fs::read(&path).unwrap(), payload);
+        }
+
+        // Opening a FIFO blocks a worker until a writer opens it, so drop
+        // must wait. Emulation only: `io_uring` opens it without blocking.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("dropped.bin");
-        let payload = vec![7u8; 1 << 20];
+        let fifo = fifo(dir.path().join("blocked"));
+        let mut disk = DiskIo::emulated(DiskConfig::default()).unwrap();
+        disk.open(&fifo, OpenOptions::new().read(true)).unwrap();
+        disk.submit();
+        let (dropped, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(disk);
+            dropped.send(()).unwrap();
+        });
+        assert!(done.recv_timeout(StdDuration::from_millis(200)).is_err(), "drop did not wait");
+        let _writer = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        done.recv_timeout(StdDuration::from_secs(5)).expect("drop hung");
+    }
+
+    /// Whether `DiskIo::new` uses `io_uring` here; tests that count its
+    /// workers skip their `io_uring` leg otherwise.
+    fn uses_ring() -> bool {
+        !matches!(DiskIo::new(DiskConfig::default()).unwrap().backend, Backend::Emulated(_))
+    }
+
+    const CHILD: &str = "FLUX_DISK_TEST_CHILD";
+
+    /// Whether this process is a child running only `test`. Otherwise runs
+    /// `test` in such a child, asserts that it passed, and returns false.
+    fn in_child(test: &str) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+        false
+    }
+
+    /// `Cpus_allowed_list` of each `io_uring` worker serving the calling
+    /// thread or, when `emulated`, of every emulation worker in the process:
+    /// their names do not say whom they serve, so only a child process
+    /// running one test can count them.
+    fn io_worker_cores(emulated: bool) -> Vec<String> {
+        // SAFETY: no preconditions.
+        let kernel = format!("iou-wrk-{}", unsafe { libc::gettid() });
+        let mut cores = Vec::new();
+        for task in fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let comm = fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+            let comm = comm.trim();
+            if !(if emulated { comm.starts_with(WORKER_NAME_PREFIX) } else { comm == kernel }) {
+                continue;
+            }
+            let Ok(status) = fs::read_to_string(task.path().join("status")) else { continue };
+            let allowed = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+            cores.push(allowed.unwrap().trim().to_owned());
+        }
+        cores
+    }
+
+    /// The instance is built on one thread and driven by another, as a tile
+    /// does. The emulated variant runs in a child process.
+    #[test]
+    fn pinned_io_workers_run_on_the_given_core() {
+        let emulated = in_child("tests::pinned_io_workers_run_on_the_given_core");
+        if !emulated && !uses_ring() {
+            return;
+        }
+        // SAFETY: `allowed` outlives the call and its size is passed.
+        let core = unsafe {
+            let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut allowed);
+            (0..libc::CPU_SETSIZE as usize).rev().find(|&core| libc::CPU_ISSET(core, &allowed))
+        }
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = BACKENDS[usize::from(emulated)](DiskConfig::default());
+        let file = disk.open(dir.path().join("pinned.bin"), overwrite()).unwrap();
+
+        let workers = std::thread::spawn(move || {
+            let empty = pin_io_workers(&[]).unwrap_err();
+            assert_eq!(empty.kind(), std::io::ErrorKind::InvalidInput);
+            pin_io_workers(&[core]).unwrap();
+            // A create and a sync always run on a worker.
+            let synced = disk.sync_all(file).unwrap();
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |events| events.contains(&Ev::Synced(file, synced)));
+            // Alongside other tests a `/proc/self/task` scan can omit a live
+            // worker, so scan again until it shows up.
+            let deadline = StdInstant::now() + StdDuration::from_secs(5);
+            loop {
+                let workers = io_worker_cores(emulated);
+                if !workers.is_empty() || StdInstant::now() >= deadline {
+                    break workers;
+                }
+            }
+        })
+        .join()
+        .unwrap();
+
+        assert!(!workers.is_empty(), "the ops ran on a worker");
+        assert!(workers.iter().all(|cores| *cores == core.to_string()), "{workers:?} vs {core}");
+    }
+
+    /// Pinning first sets up the thread's first ring, which must not cap its
+    /// workers at one. Opening a FIFO for writing with `O_CREAT` blocks an
+    /// `io_uring` worker until the FIFO has a reader, on every filesystem.
+    #[test]
+    fn pinning_before_any_ring_leaves_several_workers() {
+        if !uses_ring() {
+            return;
+        }
+        // SAFETY: `allowed` outlives the call and its size is passed.
+        let cores: Vec<_> = unsafe {
+            let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut allowed);
+            (0..libc::CPU_SETSIZE as usize)
+                .filter(|&core| libc::CPU_ISSET(core, &allowed))
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let fifos: Vec<_> = (0..4).map(|name| fifo(dir.path().join(name.to_string()))).collect();
+        let workers = std::thread::spawn(move || {
+            pin_io_workers(&cores).unwrap();
+            let mut disk = DiskIo::new(DiskConfig::default()).unwrap();
+            let open = OpenOptions::new().write(true).create(true);
+            let opened: Vec<_> =
+                fifos.iter().map(|fifo| Ev::Opened(disk.open(fifo, open).unwrap())).collect();
+            let mut events = Vec::new();
+            let deadline = StdInstant::now() + StdDuration::from_secs(1);
+            while io_worker_cores(false).len() <= 1 && StdInstant::now() < deadline {
+                disk.poll_with(|event| events.push(Ev::from(event)));
+                std::thread::sleep(StdDuration::from_millis(1));
+            }
+            let readers: Vec<_> = fifos
+                .iter()
+                .map(|fifo| {
+                    let mut read = fs::OpenOptions::new();
+                    read.read(true).custom_flags(libc::O_NONBLOCK).open(fifo).unwrap()
+                })
+                .collect();
+            drive(&mut disk, &mut events, |events| opened.iter().all(|open| events.contains(open)));
+            drop(readers);
+            io_worker_cores(false).len()
+        })
+        .join()
+        .unwrap();
+        assert!(workers > 1, "{workers} worker served four blocked opens");
+    }
+
+    /// Each instance is built and limited on one thread and driven by
+    /// another, as a tile does. Opening a FIFO for writing blocks until it has
+    /// a reader on every filesystem, and with `O_CREAT` always runs on an
+    /// `io_uring` worker, so each open holds a worker until released. The
+    /// emulated variant runs in a child process.
+    #[test]
+    fn io_worker_limit_set_before_attaching_caps_the_submitting_thread() {
+        /// Opens every FIFO at once on a new thread, gives the workers a
+        /// second to exceed two, releases the opens, runs `after` there and
+        /// returns how many workers served the thread.
+        fn busy_workers(
+            mut disk: DiskIo,
+            emulated: bool,
+            fifos: &[PathBuf],
+            after: impl FnOnce(&mut DiskIo) + Send + 'static,
+        ) -> usize {
+            let fifos = fifos.to_vec();
+            std::thread::spawn(move || {
+                let open = OpenOptions::new().write(true).create(true);
+                let opened: Vec<_> =
+                    fifos.iter().map(|fifo| Ev::Opened(disk.open(fifo, open).unwrap())).collect();
+                let mut events = Vec::new();
+                let deadline = StdInstant::now() + StdDuration::from_secs(1);
+                while io_worker_cores(emulated).len() <= 2 && StdInstant::now() < deadline {
+                    disk.poll_with(|event| events.push(Ev::from(event)));
+                    std::thread::sleep(StdDuration::from_millis(1));
+                }
+                let readers: Vec<_> = fifos
+                    .iter()
+                    .map(|fifo| {
+                        let mut read = fs::OpenOptions::new();
+                        read.read(true).custom_flags(libc::O_NONBLOCK).open(fifo).unwrap()
+                    })
+                    .collect();
+                drive(&mut disk, &mut events, |events| {
+                    opened.iter().all(|open| events.contains(open))
+                });
+                drop(readers);
+                let workers = io_worker_cores(emulated).len();
+                after(&mut disk);
+                workers
+            })
+            .join()
+            .unwrap()
+        }
+        let emulated =
+            in_child("tests::io_worker_limit_set_before_attaching_caps_the_submitting_thread");
+        if !emulated && !uses_ring() {
+            return;
+        }
+        let new = BACKENDS[usize::from(emulated)];
+        let dir = tempfile::tempdir().unwrap();
+        let fifos: Vec<_> = (0..16).map(|name| fifo(dir.path().join(name.to_string()))).collect();
+
+        let mut limited = new(DiskConfig::default());
+        limited.limit_io_workers(2, 0).unwrap();
+        let workers = busy_workers(limited, emulated, &fifos, move |disk| {
+            let previous = disk.limit_io_workers(3, 0).unwrap();
+            assert_eq!(previous[0], 2);
+            for _ in 0..2 {
+                assert_eq!(disk.limit_io_workers(0, 0).unwrap(), [3, previous[1]]);
+            }
+            if emulated {
+                disk.limit_io_workers(1_000, 0).unwrap();
+                assert_eq!(disk.limit_io_workers(0, 0).unwrap()[0], 0x80);
+            }
+        });
+        assert!((1..=2).contains(&workers), "{workers} workers despite a limit of 2");
+
+        // The limited pool's workers exit once its thread and instance are gone.
+        let deadline = StdInstant::now() + StdDuration::from_secs(5);
+        while emulated && !io_worker_cores(true).is_empty() {
+            assert!(StdInstant::now() < deadline, "the limited pool's workers stayed");
+            std::thread::sleep(StdDuration::from_millis(1));
+        }
+        let after_dir = tempfile::tempdir().unwrap();
+        let after = after_dir.path().join("after.bin");
+        let workers = busy_workers(new(DiskConfig::default()), emulated, &fifos, move |disk| {
+            // Lowering the limit of a grown pool only stops growth; a worker
+            // that exited instead would swallow this open's wakeup.
+            if emulated {
+                disk.limit_io_workers(1, 0).unwrap();
+                let opened = Ev::Opened(disk.open(&after, overwrite()).unwrap());
+                drive(disk, &mut Vec::new(), |events| events.contains(&opened));
+            }
+        });
+        assert!(workers > 2, "only {workers} workers without a limit");
+    }
+
+    /// Runs again in a child process whose `io_uring_setup` fails with `EPERM`,
+    /// as under Docker's default seccomp profile.
+    #[test]
+    fn refused_io_uring_falls_back_to_workers() {
+        if !in_child("tests::refused_io_uring_falls_back_to_workers") {
+            return;
+        }
+        // The child runs natively, so the syscall number alone identifies
+        // `io_uring_setup`.
+        let filter = [
+            libc::sock_filter {
+                code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0, // seccomp_data.nr
+            },
+            libc::sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_io_uring_setup as u32,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_RET | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+        let program =
+            libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr().cast_mut() };
+        // SAFETY: `program` and `filter` outlive the calls; the filter only
+        // makes one syscall fail.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            let installed =
+                libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program);
+            assert_eq!(installed, 0);
+        }
+        let refused = io_uring::IoUring::new(1).err().map(|error| error.raw_os_error());
+        assert_eq!(refused, Some(Some(libc::EPERM)));
+
+        let dir = tempfile::tempdir().unwrap();
         let mut disk = DiskIo::default();
-        let file = disk.open(&path, overwrite()).unwrap();
+        let file = disk.open(dir.path().join("refused.bin"), overwrite().read(true)).unwrap();
+        assert!(disk.write_with(file, |buf| buf.extend_from_slice(b"fallback")));
+        disk.sync_data(file).unwrap();
+        assert!(disk.read_at(file, 0, 8));
         let mut events = Vec::new();
-        drive(&mut disk, &mut events, |events| events.contains(&Ev::Opened(file)));
-        assert!(disk.write_with(file, |buf| buf.extend_from_slice(&payload)));
-        disk.poll_with(|_| {});
-        drop(disk);
-        assert_eq!(fs::read(&path).unwrap(), payload);
+        let read = Ev::Read { file, offset: 0, payload: b"fallback".to_vec(), eof: false };
+        drive(&mut disk, &mut events, |events| events.contains(&read));
     }
 }

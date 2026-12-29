@@ -1,28 +1,26 @@
 use std::{collections::VecDeque, fmt, io, net::SocketAddr};
 
 use bytes::BytesMut;
-use flux_timing::{IngestionTime, Instant};
+use flux_timing::{Duration, IngestionTime, Instant, Repeater};
 use http::{HeaderMap, StatusCode};
 use mio::Token;
 use rustc_hash::FxHashMap;
 
 use super::{
-    Code, MessageDecoder, Metadata, Request, Response, Status, Stream, add_response_headers,
-    parse_request, response_headers,
+    Code, MessageDecoder, Metadata, Request, Response, Status, Stream, TCP_BACKLOG,
+    add_response_headers, missing, parse_request, prefix, response_headers,
 };
 use crate::{
     Framing, Group, NetworkCore, NetworkEvent, PayloadBuf, ReplayPolicy, TcpGroupConfig,
-    http2::{self, FRAME_HEADER_LEN, SendError},
+    http2::{self, SendError},
 };
 
-/// Output waits in HTTP/2 while TCP holds this many unsent bytes, so slow
-/// peers are bounded by the HTTP/2 send buffer and per-call buffers.
-const TCP_BACKLOG: usize = 64 * 1024;
-/// An incomplete frame is retained between reads; anything longer than the
-/// largest frame we advertise is a protocol error.
-const MAX_PARTIAL_INPUT: usize = http2::DEFAULT_MAX_FRAME_SIZE as usize + FRAME_HEADER_LEN;
 /// `RST_STREAM` code for a call the server cannot complete.
 const INTERNAL_ERROR: u32 = 2;
+/// A connection's calls together hold at most this many streams' worth of
+/// `max_queued_bytes` and `max_message_size`, so a peer opening many streams
+/// cannot pin every stream's limit at once.
+const CONNECTION_STREAM_LIMITS: usize = 32;
 
 /// The route callback: the request with its message, and the reply payload
 /// to serialize a [`Response::Message`] into. Framing stays out of reach.
@@ -32,11 +30,15 @@ impl<F: FnMut(&Request<'_>, &mut PayloadBuf<'_>) -> Response> Route for F {}
 #[derive(Clone, Copy, Debug)]
 pub struct GrpcConfig {
     pub http2: http2::Http2Config,
-    /// Largest accepted request message.
+    /// Largest accepted request message. A connection's partly received
+    /// messages together may hold 32 times this; a call taking them past
+    /// it finishes with `RESOURCE_EXHAUSTED`.
     pub max_message_size: usize,
     /// Bytes a stream may hold beyond what HTTP/2 flow control and the send
     /// buffer accept. A stream past this limit lags: its unsent messages are
-    /// dropped and it finishes with `RESOURCE_EXHAUSTED`.
+    /// dropped and it finishes with `RESOURCE_EXHAUSTED`. A connection's
+    /// streams together may hold 32 times this; a send past it lags its
+    /// stream likewise.
     pub max_queued_bytes: usize,
     /// Calls the server preallocates and reuses across all connections. More
     /// calls in flight at once are allocated and freed as they come and go.
@@ -44,6 +46,8 @@ pub struct GrpcConfig {
     /// Capacity of a pooled call's reply and metadata buffers. Buffers that
     /// grew for a larger message shrink back to it when the call is reused.
     pub pooled_buffer: usize,
+    /// See [`TcpGroupConfig::max_accepts_per_poll`].
+    pub max_accepts_per_poll: Option<usize>,
 }
 
 impl Default for GrpcConfig {
@@ -54,7 +58,18 @@ impl Default for GrpcConfig {
             max_queued_bytes: 4 * 1024 * 1024,
             pooled_calls: 128,
             pooled_buffer: 4 * 1024,
+            max_accepts_per_poll: None,
         }
+    }
+}
+
+impl GrpcConfig {
+    const fn connection_queued_bytes(&self) -> usize {
+        self.max_queued_bytes.saturating_mul(CONNECTION_STREAM_LIMITS)
+    }
+
+    const fn connection_buffered_bytes(&self) -> usize {
+        self.max_message_size.saturating_mul(CONNECTION_STREAM_LIMITS)
     }
 }
 
@@ -63,8 +78,9 @@ impl Default for GrpcConfig {
 pub enum Closed {
     /// Finished, reset, or disconnected.
     Ended,
-    /// Held more than `max_queued_bytes` unsent: its messages were dropped
-    /// and it finished with `RESOURCE_EXHAUSTED`.
+    /// Held more than `max_queued_bytes` unsent, or its connection's streams
+    /// together held more than their limit: its messages were dropped and it
+    /// finished with `RESOURCE_EXHAUSTED`.
     Lagged,
 }
 
@@ -79,13 +95,6 @@ impl fmt::Display for Closed {
 
 impl std::error::Error for Closed {}
 
-fn prefix(length: usize) -> [u8; 5] {
-    let length = u32::try_from(length).expect("gRPC messages are below 4 GiB");
-    let mut prefix = [0; 5];
-    prefix[1..].copy_from_slice(&length.to_be_bytes());
-    prefix
-}
-
 #[allow(clippy::struct_excessive_bools)]
 struct Call {
     metadata: Metadata,
@@ -93,6 +102,8 @@ struct Call {
     /// finish before routing.
     routed: bool,
     decoder: MessageDecoder,
+    /// When the partly received message in `decoder` began arriving.
+    partial_since: Instant,
     credit: u32,
     input_closed: bool,
     streaming: bool,
@@ -144,6 +155,7 @@ impl Call {
             metadata,
             routed: false,
             decoder: MessageDecoder::new(limit),
+            partial_since: Instant::ZERO,
             credit: 0,
             input_closed: false,
             streaming: false,
@@ -192,6 +204,12 @@ impl Call {
         self.streaming && self.trailers.is_none()
     }
 
+    /// Unsent stream messages, counted in `Held::queued`. A unary reply in
+    /// `out` is not counted.
+    fn queued(&self) -> usize {
+        if self.streaming { self.out.len() - self.offset } else { 0 }
+    }
+
     fn finish(&mut self, status: &Status) {
         self.finish_with(StatusCode::OK, status);
     }
@@ -210,9 +228,35 @@ impl Call {
     }
 
     fn push(&mut self, prefix: &[u8], payload: &[u8]) {
+        if self.offset > self.out.len() / 2 {
+            self.compact();
+        }
         self.out.extend_from_slice(prefix);
         self.out.extend_from_slice(payload);
         self.ends.push_back(self.out.len());
+    }
+
+    /// Cuts the messages HTTP/2 has taken from the front of `out`, which
+    /// `drive` clears only once `out` fully drains. The cut stays at a
+    /// message end, so `drop_unsent` still keeps a partly written message
+    /// whole.
+    fn compact(&mut self) {
+        let mut cut = 0;
+        while let Some(&end) = self.ends.front() &&
+            end <= self.offset
+        {
+            cut = end;
+            self.ends.pop_front();
+        }
+        if cut == 0 {
+            return;
+        }
+        self.out.copy_within(cut.., 0);
+        self.out.truncate(self.out.len() - cut);
+        self.offset -= cut;
+        for end in &mut self.ends {
+            *end -= cut;
+        }
     }
 
     /// Drops unsent messages, keeping the rest of one partly written.
@@ -237,6 +281,7 @@ impl Call {
             return;
         }
         let Self { metadata, routed, decoder, out, .. } = self;
+        let had_partial = decoder.partial();
         let mut response = None;
         let mut extra = false;
         let result = decoder.receive(data, end, |message| {
@@ -252,12 +297,20 @@ impl Call {
             let request = Request { metadata, message };
             response = Some(route(&request, &mut PayloadBuf::new(out)));
         });
+        if !had_partial && self.decoder.partial() {
+            self.partial_since = read.internal();
+        }
         match response {
             Some(Response::Message) => {
                 let length = self.out.len() - 5;
-                // No `ends`: only streams lag.
-                self.out[..5].copy_from_slice(&prefix(length));
-                self.finish(&Status::ok());
+                if u32::try_from(length).is_ok() {
+                    // No `ends`: only streams lag.
+                    self.out[..5].copy_from_slice(&prefix(length));
+                    self.finish(&Status::ok());
+                } else {
+                    self.out = Vec::new();
+                    self.finish(&Status::new(Code::ResourceExhausted, "unary reply too large"));
+                }
             }
             Some(Response::Status(status)) => {
                 self.out.clear();
@@ -329,15 +382,42 @@ impl Call {
     }
 }
 
+/// Bytes a connection's calls hold outside HTTP/2.
+#[derive(Default)]
+struct Held {
+    /// Sum of `Call::queued`.
+    queued: usize,
+    /// Sum of partly received request messages.
+    buffered: usize,
+}
+
+impl Held {
+    /// Every call leaving a connection's `calls` passes through here.
+    fn remove(&mut self, call: &Call) {
+        self.queued -= call.queued();
+        self.buffered -= call.decoder.message.len();
+    }
+}
+
 struct Connection {
     h2: http2::ServerConnection,
     /// A frame left incomplete by the previous read.
     input: Vec<u8>,
     /// When the read holding the first byte of `input` was received.
     input_received_at: IngestionTime,
+    /// When the client preface and SETTINGS start counting against the
+    /// timeout: on accept, or once the TLS handshake deadline has passed.
+    setup_from: Instant,
+    /// When a request last reached the route callback, or a sweep last found
+    /// a routed call open; from `setup_from` before either.
+    active_at: Instant,
+    /// When the idle GOAWAY was sent; the connection is closed one idle
+    /// timeout later, its final TCP flush included.
+    idle_drain_started: Option<Instant>,
     peer: SocketAddr,
     tls: bool,
     calls: FxHashMap<u32, Call>,
+    held: Held,
     /// Calls with work for HTTP/2, each listed once.
     pending: Vec<u32>,
     closing: bool,
@@ -362,26 +442,19 @@ fn recycle(mut call: Call, free: &mut Vec<Call>, config: &GrpcConfig) {
     }
 }
 
-/// Bytes still needed to complete the frame that starts `input`. Leftover
-/// input always starts at a frame: HTTP/2 consumes partial prefaces itself.
-fn missing(input: &[u8]) -> Result<usize, http2::Error> {
-    let Some(header) = input.get(..FRAME_HEADER_LEN) else {
-        return Ok(FRAME_HEADER_LEN - input.len());
-    };
-    let frame = FRAME_HEADER_LEN +
-        (usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]));
-    if frame > MAX_PARTIAL_INPUT {
-        return Err(http2::Error::FrameSize);
-    }
-    Ok(frame - input.len())
-}
-
 /// Returns every call of a closing connection to the pool.
 fn release(connection: &mut Connection, free: &mut Vec<Call>, config: &GrpcConfig) {
     for (_, call) in connection.calls.drain() {
+        connection.held.remove(&call);
         recycle(call, free, config);
     }
+    debug_assert!(connection.held.queued == 0 && connection.held.buffered == 0);
     connection.pending.clear();
+}
+
+/// Sweeps at most once a second, or once per timeout if shorter.
+fn sweep_for(timeout: Duration) -> Repeater {
+    Repeater::every(timeout.min(Duration::from_secs(1)))
 }
 
 fn mark(id: u32, call: &mut Call, pending: &mut Vec<u32>) {
@@ -392,6 +465,19 @@ fn mark(id: u32, call: &mut Call, pending: &mut Vec<u32>) {
 }
 
 impl Connection {
+    /// The client preface and SETTINGS, a partly received frame, header block
+    /// or request message has waited `timeout`. Open streams between messages
+    /// do not count.
+    fn stalled(&self, now: Instant, timeout: Duration) -> bool {
+        let expired = |since: Instant| timeout <= now.saturating_sub(since);
+        (!self.h2.peer_settings_received() && expired(self.setup_from)) ||
+            self.h2.incomplete_headers_at().is_some_and(|at| expired(at.internal())) ||
+            (!self.input.is_empty() && expired(self.input_received_at.internal())) ||
+            self.calls.values().any(|call| {
+                call.trailers.is_none() && call.decoder.partial() && expired(call.partial_since)
+            })
+    }
+
     fn receive(
         &mut self,
         token: Token,
@@ -440,7 +526,7 @@ impl Connection {
         free: &mut Vec<Call>,
         route: &mut impl Route,
     ) -> Result<usize, http2::Error> {
-        let Self { h2, peer, tls, calls, pending, .. } = self;
+        let Self { h2, peer, tls, calls, held, pending, active_at, .. } = self;
         h2.receive(input, started, |event| match event {
             http2::Event::Request { stream_id, head, end_stream, received_at } => {
                 let stream = Stream { token, id: stream_id };
@@ -466,7 +552,29 @@ impl Connection {
             http2::Event::Data { stream_id, data, end_stream } => {
                 if let Some(call) = calls.get_mut(&stream_id) {
                     call.credit += data.len() as u32;
+                    let before = call.decoder.message.len();
+                    let routed = call.routed;
                     call.receive(data, end_stream, read, route);
+                    if !routed && call.routed {
+                        *active_at = read.internal();
+                    }
+                    let after = call.decoder.message.len();
+                    if after != before {
+                        held.buffered = held.buffered - before + after;
+                        if held.buffered > config.connection_buffered_bytes() {
+                            held.buffered -= after;
+                            call.decoder.reset();
+                            call.decoder.message.shrink_to(config.pooled_buffer);
+                            call.finish(&Status::new(
+                                Code::ResourceExhausted,
+                                "gRPC messages exceed connection limit",
+                            ));
+                        } else if after < before {
+                            // A call routes one request, so a completed
+                            // message's buffer is never reused.
+                            call.decoder.message.shrink_to(config.pooled_buffer);
+                        }
+                    }
                     mark(stream_id, call, pending);
                 }
             }
@@ -480,6 +588,7 @@ impl Connection {
                 // A stale `pending` entry is skipped by `drive`; stream ids
                 // are never reused.
                 if let Some(call) = calls.remove(&stream_id) {
+                    held.remove(&call);
                     recycle(call, free, config);
                 }
             }
@@ -489,7 +598,7 @@ impl Connection {
 
     /// Advances every pending call; blocked calls stay pending.
     fn drive(&mut self, fields: &ResponseFields, config: &GrpcConfig, free: &mut Vec<Call>) {
-        let Self { h2, calls, pending, .. } = self;
+        let Self { h2, calls, held, pending, .. } = self;
         // Order is irrelevant: every blocked call is retried on each drive.
         let mut i = 0;
         while i < pending.len() {
@@ -497,25 +606,38 @@ impl Connection {
             let done = match calls.get_mut(&id) {
                 // Reset by the client since it was listed.
                 None => false,
-                Some(call) => match call.drive(id, h2, fields) {
-                    Err(SendError::WouldBlock) => {
-                        i += 1;
-                        continue;
+                Some(call) => {
+                    let queued = call.queued();
+                    let result = call.drive(id, h2, fields);
+                    held.queued -= queued - call.queued();
+                    match result {
+                        Err(SendError::WouldBlock) => {
+                            i += 1;
+                            continue;
+                        }
+                        Ok(false) => {
+                            // Drained: give back a buffer grown well past
+                            // normal backlogs, so idle streams do not pin
+                            // it. Smaller ones keep it to avoid reallocating.
+                            if call.out.capacity() > config.max_queued_bytes / 4 {
+                                call.out.shrink_to(config.pooled_buffer);
+                            }
+                            call.pending = false;
+                            false
+                        }
+                        Ok(true) | Err(SendError::Closed) => true,
+                        Err(_) => {
+                            // Never leave the client waiting on a call we dropped.
+                            let _ = h2.reset(id, INTERNAL_ERROR);
+                            true
+                        }
                     }
-                    Ok(false) => {
-                        call.pending = false;
-                        false
-                    }
-                    Ok(true) | Err(SendError::Closed) => true,
-                    Err(_) => {
-                        // Never leave the client waiting on a call we dropped.
-                        let _ = h2.reset(id, INTERNAL_ERROR);
-                        true
-                    }
-                },
+                }
             };
             if done {
-                recycle(calls.remove(&id).unwrap(), free, config);
+                let call = calls.remove(&id).unwrap();
+                held.remove(&call);
+                recycle(call, free, config);
             }
             pending.swap_remove(i);
         }
@@ -551,6 +673,16 @@ pub struct GrpcServer {
     /// `GrpcConfig::pooled_calls`.
     free: Vec<Call>,
     fields: ResponseFields,
+    /// See [`Self::set_max_connections_per_ip`].
+    max_connections_per_ip: usize,
+    /// See [`Self::set_max_connections`].
+    max_connections: usize,
+    /// See [`Self::set_partial_input_timeout`].
+    partial_input: Option<Duration>,
+    /// See [`Self::set_idle_timeout`].
+    idle: Option<Duration>,
+    /// Paces the sweep that applies both timeouts; set with either.
+    sweep: Option<Repeater>,
 }
 
 impl GrpcServer {
@@ -572,7 +704,69 @@ impl GrpcServer {
             dirty: Vec::new(),
             free,
             fields: ResponseFields::new(),
+            max_connections_per_ip: usize::MAX,
+            max_connections: usize::MAX,
+            partial_input: None,
+            idle: None,
+            sweep: None,
         })
+    }
+
+    /// Caps concurrent connections, TLS handshakes included, in each of the
+    /// server's plain and TLS groups; see [`NetworkCore::set_max_connections`].
+    /// Unset, connections are unlimited. The cap bounds resources: idle
+    /// connections hold slots until [`Self::set_idle_timeout`] closes them.
+    pub fn set_max_connections(&mut self, net: &mut NetworkCore, max: usize) {
+        self.max_connections = max;
+        for group in std::iter::once(self.plain).chain(self.tls) {
+            net.set_max_connections(group, max);
+        }
+    }
+
+    /// Caps concurrent connections from one peer address in each of the
+    /// server's plain and TLS groups; see
+    /// [`NetworkCore::set_max_connections_per_ip`]. Unset, a peer is limited
+    /// only by [`Self::set_max_connections`].
+    pub fn set_max_connections_per_ip(&mut self, net: &mut NetworkCore, max: usize) {
+        self.max_connections_per_ip = max;
+        for group in std::iter::once(self.plain).chain(self.tls) {
+            net.set_max_connections_per_ip(group, max);
+        }
+    }
+
+    /// Closes a connection whose client preface and SETTINGS, or a partly
+    /// received frame, header block or request message, stay incomplete for
+    /// `timeout`. Unset, no connection is closed for this. The preface time
+    /// starts on accept, or for TLS once the handshake deadline has passed.
+    /// Streams idle between complete messages do not count. A message's time
+    /// starts with the first read that leaves it incomplete and progress does
+    /// not extend it, so it bounds a whole message's transfer: allow for large
+    /// requests over slow links. Expiry is checked at most once a second, or
+    /// once per timeout if shorter. Panics if `timeout` is zero.
+    pub fn set_partial_input_timeout(&mut self, timeout: Duration) {
+        assert!(Duration::ZERO < timeout, "partial_input_timeout must be positive");
+        self.partial_input = Some(timeout);
+        self.sweep = self.partial_input.into_iter().chain(self.idle).min().map(sweep_for);
+    }
+
+    /// Sends GOAWAY to, then closes, a connection that has had no call open
+    /// for `timeout`; a client reconnects for its next call. Unset, a
+    /// connection may stay idle without limit. A call counts from when its
+    /// request message reaches the route callback until it ends. After
+    /// GOAWAY, streams it already accepted, a request still arriving
+    /// included, can finish; the connection closes once they have, or one
+    /// more `timeout` later, its final TCP flush included, plus the time
+    /// until the next sweep. The partial-input timeout still applies during
+    /// the drain.
+    /// Idle time is measured from accept, or for TLS from the handshake
+    /// deadline, then from the last request or the last check that found a
+    /// call open, so a connection can close up to one check interval early.
+    /// Expiry is checked at most once a second, or once per timeout if
+    /// shorter. Panics if `timeout` is zero.
+    pub fn set_idle_timeout(&mut self, timeout: Duration) {
+        assert!(Duration::ZERO < timeout, "idle_timeout must be positive");
+        self.idle = Some(timeout);
+        self.sweep = self.partial_input.into_iter().chain(self.idle).min().map(sweep_for);
     }
 
     fn group_config(config: GrpcConfig) -> TcpGroupConfig {
@@ -584,6 +778,7 @@ impl GrpcServer {
             max_frame_size: config.http2.max_send_buffer,
             backlog_warn_bytes: None,
             max_backlog_bytes: Some(4 * (TCP_BACKLOG + config.http2.max_send_buffer)),
+            max_accepts_per_poll: config.max_accepts_per_poll,
             ..TcpGroupConfig::default()
         }
     }
@@ -607,7 +802,14 @@ impl GrpcServer {
                 "gRPC TLS requires only h2 ALPN",
             ));
         }
-        let group = *self.tls.get_or_insert_with(|| net.add_group(Self::group_config(self.config)));
+        let (grpc_config, max, max_per_ip) =
+            (self.config, self.max_connections, self.max_connections_per_ip);
+        let group = *self.tls.get_or_insert_with(|| {
+            let group = net.add_group(Self::group_config(grpc_config));
+            net.set_max_connections(group, max);
+            net.set_max_connections_per_ip(group, max_per_ip);
+            group
+        });
         net.listen_tls(group, addr, config).map(drop)
     }
 
@@ -634,13 +836,22 @@ impl GrpcServer {
                 let h2 = http2::ServerConnection::new(self.config.http2)
                     .expect("validated HTTP/2 configuration");
                 let tls = Some(group) == self.tls;
+                let mut setup_from = Instant::now();
+                if tls {
+                    // `Accepted` precedes the handshake, which has its own deadline.
+                    setup_from += Self::group_config(self.config).handshake_timeout;
+                }
                 let connection = self.connections.entry(token).insert_entry(Connection {
                     h2,
                     input: Vec::new(),
                     input_received_at: IngestionTime::default(),
+                    setup_from,
+                    active_at: setup_from,
+                    idle_drain_started: None,
                     peer: peer_addr,
                     tls,
                     calls: FxHashMap::default(),
+                    held: Held::default(),
                     pending: Vec::new(),
                     closing: false,
                     dirty: false,
@@ -681,6 +892,7 @@ impl GrpcServer {
     /// closes. Panics above 4 GiB.
     pub fn send(&mut self, stream: Stream, payload: &[u8]) -> Result<(), Closed> {
         let max_queued = self.config.max_queued_bytes;
+        let connection_queued = self.config.connection_queued_bytes();
         let connection = self.connections.get_mut(&stream.token).ok_or(Closed::Ended)?;
         touch(stream.token, connection, &mut self.dirty);
         let call = connection
@@ -689,28 +901,46 @@ impl GrpcServer {
             .filter(|call| call.is_open())
             .ok_or(Closed::Ended)?;
         let prefix = prefix(payload.len());
-        if call.headers_sent && call.out.is_empty() {
+        let len = prefix.len() + payload.len();
+        let queued = call.queued();
+        // Checked before the fast path: once part of a message is in HTTP/2,
+        // its rest must be queued.
+        let lags = if connection.held.queued + len > connection_queued {
+            true
+        } else if call.headers_sent && call.out.is_empty() {
             // Fast path: header, prefix and payload go straight into HTTP/2.
             match connection.h2.send_data_prefixed(stream.id, &prefix, payload, false) {
-                Ok(n) if n == prefix.len() + payload.len() => return Ok(()),
-                Ok(n) => call.offset = n,
-                Err(SendError::WouldBlock) => {}
+                Ok(n) if n == len => return Ok(()),
+                // A partly written message must be completed, so its rest is
+                // queued whatever `max_queued_bytes`.
+                Ok(n) => {
+                    call.offset = n;
+                    false
+                }
+                Err(SendError::WouldBlock) => false,
                 Err(error) => {
                     if error != SendError::Closed {
                         let _ = connection.h2.reset(stream.id, INTERNAL_ERROR);
                     }
                     let call = connection.calls.remove(&stream.id).unwrap();
+                    connection.held.remove(&call);
                     recycle(call, &mut self.free, &self.config);
                     return Err(Closed::Ended);
                 }
             }
-        } else if call.out.len() - call.offset + prefix.len() + payload.len() > max_queued {
+        } else {
+            queued + len > max_queued
+        };
+        if lags {
             call.drop_unsent();
+            connection.held.queued -= queued - call.queued();
+            call.out.shrink_to(self.config.pooled_buffer);
             call.finish(&Status::new(Code::ResourceExhausted, "stream lagged"));
             mark(stream.id, call, &mut connection.pending);
             return Err(Closed::Lagged);
         }
         call.push(&prefix, payload);
+        connection.held.queued += call.queued() - queued;
         mark(stream.id, call, &mut connection.pending);
         Ok(())
     }
@@ -757,10 +987,52 @@ impl GrpcServer {
         self.connections.is_empty()
     }
 
+    /// Closes connections whose input stayed partly received past the
+    /// partial-input timeout, and sends GOAWAY to those idle past the idle
+    /// timeout, for each that is set. Runs at most once per sweep interval.
+    fn close_expired(&mut self, net: &mut NetworkCore) {
+        let Self { connections, dirty, free, config, partial_input, idle, sweep, .. } = self;
+        let Some(sweep) = sweep else { return };
+        if connections.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if !sweep.fired_at(now) {
+            return;
+        }
+        connections.retain(|&token, connection| {
+            let drain_over = idle
+                .zip(connection.idle_drain_started)
+                .is_some_and(|(timeout, started)| timeout <= now.saturating_sub(started));
+            if drain_over || partial_input.is_some_and(|timeout| connection.stalled(now, timeout)) {
+                net.disconnect(token);
+                release(connection, free, config);
+                return false;
+            }
+            let Some(timeout) = *idle else { return true };
+            if connection.closing || connection.idle_drain_started.is_some() {
+                return true;
+            }
+            if connection.calls.values().any(|call| call.routed) {
+                connection.active_at = now;
+            } else if timeout <= now.saturating_sub(connection.active_at) {
+                if connection.h2.go_away().is_err() {
+                    net.disconnect(token);
+                    release(connection, free, config);
+                    return false;
+                }
+                connection.idle_drain_started = Some(now);
+                touch(token, connection, dirty);
+            }
+            true
+        });
+    }
+
     /// Advances calls and writes each connection's output to TCP. Call once
     /// per iteration after `on_event`, even without events, so queued sends
     /// and finishes go out.
     pub fn drive(&mut self, net: &mut NetworkCore) {
+        self.close_expired(net);
         let Self { connections, dirty, free, fields, config, .. } = self;
         let mut i = 0;
         while i < dirty.len() {
@@ -822,8 +1094,14 @@ fn drive_connection(
     let drained =
         connection.closing || (connection.h2.is_draining() && connection.calls.is_empty());
     if drained && connection.h2.output().is_empty() {
-        net.disconnect_when_drained(token);
+        let disconnecting = net.disconnect_when_drained(token);
         release(connection, free, config);
+        // An idle drain keeps its deadline until TCP has flushed and
+        // disconnected, which removes the connection.
+        if disconnecting && connection.idle_drain_started.is_some() {
+            connection.closing = true;
+            return true;
+        }
         return false;
     }
     true

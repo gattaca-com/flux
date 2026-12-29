@@ -12,7 +12,7 @@ use super::{
     perf::{PerfSample, Schema},
 };
 
-pub(super) trait RingEntry: Copy + Default {
+pub(super) trait RingEntry: Copy + Default + type_hash::TypeHash {
     const PREFIX: &'static str;
 }
 
@@ -29,6 +29,7 @@ impl RingEntry for AllocSample {
 }
 
 /// 256k entries ≈ 6 MiB of marks per thread.
+#[cfg_attr(feature = "disable-profiling", allow(dead_code))]
 pub(super) const RING_CAPACITY: usize = 1 << 18;
 
 #[derive(Clone)]
@@ -90,6 +91,7 @@ impl QueueDir {
         }
     }
 
+    #[cfg_attr(feature = "disable-profiling", allow(dead_code))]
     pub(super) fn ring<T: RingEntry>(&self, token: &str) -> Queue<T> {
         let path = self.path::<T>(token);
         // Discard any leftover backing under this stable name first: a crashed
@@ -135,7 +137,8 @@ pub(super) fn in_process_app() -> String {
             .to_str()
             .and_then(|name| name.strip_prefix(IN_PROCESS_APP_PREFIX))
             .and_then(|pid| pid.parse().ok());
-        if pid.is_some_and(|pid| !is_pid_alive(pid)) {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && pid.is_some_and(|pid| !is_pid_alive(pid))
+        {
             cleanup_shmem(&entry.path());
         }
     }
