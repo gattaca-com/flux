@@ -740,7 +740,7 @@ versioned_struct!(WithVec =>
 );
 
 #[test]
-fn array_vec_leaf_roundtrips() {
+fn array_vec_leaf_and_metadata_roundtrip() {
     let mut items = ArrayVec::new();
     items.push(10);
     items.push(20);
@@ -750,7 +750,7 @@ fn array_vec_leaf_roundtrips() {
     let mut cache = BlobCache::new();
     cache.push(&InternalMessage::new(stamp(1, 1), first));
     cache.push(&InternalMessage::new(stamp(2, 2), second));
-    let meta = MetaV1 { slot: 11, instance: ArrayStr::try_from("vec").unwrap() };
+    let meta = WithVecV1 { slot: 11, items };
     let mut blobs: Vec<Vec<u8>> = Vec::new();
     cache.flush(&meta, 3, |blob| blobs.push(blob.as_bytes().to_vec()));
     assert_eq!(blobs.len(), 1);
@@ -758,7 +758,9 @@ fn array_vec_leaf_roundtrips() {
     let mut a = Scratch::new();
     let mut b = Scratch::new();
     let blob = a.load(&blobs[0]).unwrap();
-    let (_, decoded): (Meta, Vec<InternalMessage<WithVec>>) = blob.decode(&mut b).unwrap();
+    let (got_meta, decoded): (WithVec, Vec<InternalMessage<WithVec>>) =
+        blob.decode(&mut b).unwrap();
+    assert_eq!(got_meta, meta);
     assert_eq!(decoded.len(), 2);
     assert_eq!(decoded[0].data(), &first);
     assert_eq!(decoded[1].data(), &second);

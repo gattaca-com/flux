@@ -261,6 +261,7 @@ pub struct TcpGroupConfig {
     pub max_backlog_bytes: Option<usize>,
     /// Largest accepted or emitted frame payload. For [`Framing::Raw`], this
     /// caps a single send and bounds each received read chunk.
+    /// [`NetworkCore::set_max_recv_frame_size`] accepts less.
     pub max_frame_size: usize,
     /// Wire encoding used by this group.
     pub framing: Framing,
@@ -857,6 +858,17 @@ impl NetworkCore {
         tcp.max_read_bytes_per_poll = max_read_bytes.max(1);
     }
 
+    /// Lowers the largest frame payload a TCP group accepts to `max`, clamped
+    /// to `1..=max_frame_size`; frames it sends stay capped by
+    /// `max_frame_size`. A framed peer is disconnected when it sends a header
+    /// naming a longer payload, before that frame is delivered or its length
+    /// sizes a buffer. A raw group reads at most `max` at a time. Panics for a
+    /// UDP group.
+    pub fn set_max_recv_frame_size(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.max_recv_frame_size = max.clamp(1, tcp.config.max_frame_size);
+    }
+
     /// Caps concurrent accepted connections across a TCP group's listeners,
     /// TLS handshakes included; connections accepted past it are closed and
     /// counted in a warning at most every 10 seconds. Unset, a group accepts
@@ -865,6 +877,17 @@ impl NetworkCore {
     pub fn set_max_connections(&mut self, group: Group, max: usize) {
         let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
         tcp.set_max_connections(max);
+    }
+
+    /// Caps concurrent accepted connections from one peer address across a
+    /// TCP group's listeners, TLS handshakes included. An IPv4-mapped IPv6
+    /// address counts as IPv4, and other IPv6 addresses count by their /64.
+    /// Connections past it are closed and counted in the same warning as
+    /// [`Self::set_max_connections`]. Unset, a peer is limited only by the
+    /// group's cap. Panics for a UDP group.
+    pub fn set_max_connections_per_ip(&mut self, group: Group, max: usize) {
+        let GroupState::Tcp(tcp) = &mut self.groups[group.0] else { panic!("not a TCP group") };
+        tcp.set_max_connections_per_ip(max);
     }
 
     /// Bytes queued behind the socket for a TCP connection, or `None` if it
@@ -876,6 +899,32 @@ impl NetworkCore {
             GroupState::Tcp(tcp) => tcp.pending_write_bytes(token),
             GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => None,
         }
+    }
+
+    fn tcp_group_of(&self, token: Token) -> io::Result<&TcpManager> {
+        let Some(group) = self.route(token) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown token"));
+        };
+        match &self.groups[group.0] {
+            GroupState::Tcp(tcp) => Ok(tcp),
+            GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "not a TCP group"))
+            }
+        }
+    }
+
+    /// Sets `TCP_CONGESTION` (e.g. `"bbr"` or `"cubic"`) on `token`'s TCP
+    /// socket. Linux-only; returns `Unsupported` on other platforms. Callers on
+    /// latency-sensitive loops should only pass algorithms already loaded in
+    /// the kernel, as Linux may invoke `request_module` otherwise.
+    pub fn set_tcp_congestion(&self, token: Token, algo: &str) -> io::Result<()> {
+        self.tcp_group_of(token)?.set_tcp_congestion(token, algo)
+    }
+
+    /// Reads `TCP_CONGESTION` from `token`'s TCP socket. Linux-only; returns
+    /// `Unsupported` on other platforms.
+    pub fn tcp_congestion(&self, token: Token) -> io::Result<String> {
+        self.tcp_group_of(token)?.tcp_congestion(token)
     }
     #[must_use]
     pub fn connect(&mut self, group: Group, addr: SocketAddr) -> Token {

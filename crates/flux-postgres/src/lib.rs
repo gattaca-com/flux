@@ -19,8 +19,12 @@ mod scram;
 #[cfg(feature = "tls")]
 mod tls;
 
+#[cfg(feature = "tls")]
+use std::sync::Arc;
 use std::{collections::VecDeque, fmt, io, net::SocketAddr};
 
+#[cfg(feature = "tls")]
+use flux_network::tls::ClientConfig;
 use flux_network::{
     Framing, Group, NetworkCore, NetworkEvent, ReplayPolicy, TcpGroupConfig, Token, tls::Session,
 };
@@ -47,8 +51,8 @@ pub enum SslMode {
     /// TLS when the server offers it, plaintext when it declines. An offered
     /// certificate is still verified, as under [`SslMode::Require`].
     Prefer,
-    /// TLS or no connection, with the certificate verified against the
-    /// Mozilla roots and the server name: libpq's `verify-full`.
+    /// TLS or no connection. By default, verify the server name and
+    /// certificate against the Mozilla roots (libpq's `verify-full`).
     Require,
     /// TLS or no connection, accepting any certificate: libpq's `require`.
     /// Encrypts, but does not authenticate the server.
@@ -271,6 +275,8 @@ pub struct Postgres {
     ssl_mode: SslMode,
     #[cfg(feature = "tls")]
     server_name: Option<String>,
+    #[cfg(feature = "tls")]
+    tls_config: Option<Arc<ClientConfig>>,
     startup: Vec<u8>,
     tls_plain: Vec<u8>,
     tls_wire: Vec<u8>,
@@ -296,6 +302,8 @@ impl Postgres {
             ssl_mode: SslMode::Disable,
             #[cfg(feature = "tls")]
             server_name: None,
+            #[cfg(feature = "tls")]
+            tls_config: None,
             startup: Vec::new(),
             tls_plain: Vec::new(),
             tls_wire: Vec::new(),
@@ -352,12 +360,50 @@ impl Postgres {
         self
     }
 
+    /// Uses `config` for every TLS handshake in [`SslMode::Require`] and
+    /// [`SslMode::Prefer`], replacing the default Mozilla roots. This does
+    /// not enable TLS. [`SslMode::RequireUnverified`] ignores this setting.
+    ///
+    /// This example trusts a private CA bundle and verifies the server name.
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use flux_network::tls::rustls::{
+    ///     self, ClientConfig, RootCertStore, pki_types::{CertificateDer, pem::PemObject},
+    /// };
+    /// use flux_postgres::{Postgres, SslMode};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut roots = RootCertStore::empty();
+    /// for cert in CertificateDer::pem_file_iter("ca.pem")? {
+    ///     roots.add(cert?)?;
+    /// }
+    /// let config = ClientConfig::builder_with_provider(
+    ///     Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    /// )
+    /// .with_safe_default_protocol_versions()?
+    /// .with_root_certificates(roots)
+    /// .with_no_client_auth();
+    /// let client = Postgres::new("127.0.0.1:5432".parse()?)
+    ///     .with_ssl_mode(SslMode::Require)
+    ///     .with_server_name("db.example.com")
+    ///     .with_tls_config(Arc::new(config));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "tls")]
+    pub fn with_tls_config(mut self, config: Arc<ClientConfig>) -> Self {
+        assert!(self.group.is_none(), "configure before connect");
+        self.tls_config = Some(config);
+        self
+    }
+
     #[cfg(feature = "tls")]
     fn tls_session(&self) -> Session {
         let name = self.server_name.clone().unwrap_or_else(|| self.addr.ip().to_string());
         let session = Session::new(&name);
-        match self.ssl_mode {
-            SslMode::RequireUnverified => session.with_config(tls::unverified()),
+        match (self.ssl_mode, &self.tls_config) {
+            (SslMode::RequireUnverified, _) => session.with_config(tls::unverified()),
+            (_, Some(config)) => session.with_config(config.clone()),
             _ => session,
         }
     }

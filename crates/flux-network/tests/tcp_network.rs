@@ -408,6 +408,40 @@ fn oversized_frame_disconnects_the_peer() {
 }
 
 #[test]
+fn receive_limit_leaves_sends_at_max_frame_size() {
+    let addr = unused_addr();
+    let mut network = Network::default();
+    let server_group = network.add_group(TcpGroupConfig { name: "server", ..Default::default() });
+    network.set_max_recv_frame_size(server_group, 32);
+    let client_group = network.add_group(TcpGroupConfig { name: "client", ..Default::default() });
+    network.listen(server_group, addr).unwrap();
+    let client_token = network.connect(client_group, addr);
+    let server_token = wait_for_accept(&mut network, server_group);
+
+    assert!(network.send_with(server_token, |buf| buf.extend_from_slice(&[7; 64])));
+    let messages = collect_messages(&mut network, 1);
+    assert_eq!(messages, [(client_token, vec![7; 64])]);
+
+    assert!(network.send_with(client_token, |buf| buf.extend_from_slice(&[7; 33])));
+    let mut disconnected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !disconnected {
+        network.poll_with(|event| match event {
+            NetworkEvent::Disconnected { group, token, .. } if group == server_group => {
+                assert_eq!(token, server_token);
+                disconnected = true;
+            }
+            NetworkEvent::Message { group, .. } if group == server_group => {
+                panic!("frame over the receive limit was delivered")
+            }
+            _ => {}
+        });
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(disconnected);
+}
+
+#[test]
 fn hard_backlog_limit_disconnects_the_peer() {
     let addr = unused_addr();
     let mut network = Network::default();
@@ -908,4 +942,33 @@ fn accept_limit_defers_queued_connections_to_later_polls() {
     }
     assert_eq!(per_poll.iter().sum::<usize>(), peers.len());
     assert!(per_poll.iter().all(|&accepted| accepted <= 2), "{per_poll:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_congestion_get_and_set() {
+    let (mut network, group, addr) = server(64 * 1024);
+    let _peer = std::net::TcpStream::connect(addr).unwrap();
+    let token = wait_for_accept(&mut network, group);
+
+    let initial = network.tcp_congestion(token).unwrap();
+    assert!(!initial.is_empty());
+
+    let target = if initial == "reno" { "cubic" } else { "reno" };
+    network.set_tcp_congestion(token, target).unwrap();
+    assert_eq!(network.tcp_congestion(token).unwrap(), target);
+    network.set_tcp_congestion(token, &initial).unwrap();
+    assert_eq!(network.tcp_congestion(token).unwrap(), initial);
+
+    assert_eq!(
+        network.set_tcp_congestion(token, "").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        network.set_tcp_congestion(token, "0123456789abcdef").unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    network.disconnect(token);
+    assert_eq!(network.tcp_congestion(token).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }

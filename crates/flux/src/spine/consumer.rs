@@ -369,6 +369,23 @@ impl<T: 'static + Copy> SpineConsumer<T> {
     }
 
     #[inline]
+    pub fn consume_collaborative_lazy<P, F>(&mut self, producers: &mut P, mut f: F) -> bool
+    where
+        P: SpineProducers,
+        F: FnMut(T, &mut P),
+    {
+        self.inner.consume_collaborative_lazy(|m| {
+            *producers.timestamp_mut().ingestion_t_mut() = m.ingestion_time();
+            let timer = self.timers.start_for(m);
+            f(m.into_data(), producers);
+            self.timers.record_processing_and_latency_from(
+                timer,
+                producers.timestamp().ingestion_t.into(),
+            );
+        })
+    }
+
+    #[inline]
     pub fn consume_last<P, F>(&mut self, producers: &mut P, mut f: F) -> bool
     where
         P: SpineProducers,
@@ -589,17 +606,69 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
         self.consume_collaborative_internal_message(producers, |msg, payload, p| {
             read(**msg, payload, p)
         })
-        .map(|res| match res {
+        .map(Self::unwrap_dcache_read)
+    }
+
+    #[inline]
+    pub(crate) fn consume_collaborative_lazy<P, R, F>(
+        &mut self,
+        producers: &mut P,
+        mut read: F,
+    ) -> Option<DCacheRead<T, R>>
+    where
+        P: SpineProducers,
+        F: FnMut(T, &[u8], &mut P) -> R,
+    {
+        self.consume_collaborative_lazy_internal_message(producers, |msg, payload, p| {
+            read(**msg, payload, p)
+        })
+        .map(Self::unwrap_dcache_read)
+    }
+
+    #[inline]
+    fn unwrap_dcache_read<R>(res: DCacheRead<InternalMessage<T>, R>) -> DCacheRead<T, R> {
+        match res {
             DCacheRead::Ok((msg, r)) => DCacheRead::Ok((msg.into_data(), r)),
             DCacheRead::Lost(msg) => DCacheRead::Lost(msg.into_data()),
             DCacheRead::NoRef(msg) => DCacheRead::NoRef(msg.into_data()),
             DCacheRead::SpedPast => DCacheRead::SpedPast,
-        })
+        }
     }
 
     #[inline]
     pub(crate) fn consume_collaborative_internal_message<P, R, F>(
         &mut self,
+        producers: &mut P,
+        read: F,
+    ) -> Option<DCacheRead<InternalMessage<T>, R>>
+    where
+        P: SpineProducers,
+        F: FnMut(&InternalMessage<T>, &[u8], &mut P) -> R,
+    {
+        let res = self.inner.try_consume_with_epoch_collaborative().map(|(&m, p, v)| (m, p, v));
+        self.finish_collaborative_dcache(res, false, producers, read)
+    }
+
+    #[inline]
+    pub(crate) fn consume_collaborative_lazy_internal_message<P, R, F>(
+        &mut self,
+        producers: &mut P,
+        read: F,
+    ) -> Option<DCacheRead<InternalMessage<T>, R>>
+    where
+        P: SpineProducers,
+        F: FnMut(&InternalMessage<T>, &[u8], &mut P) -> R,
+    {
+        let res =
+            self.inner.try_consume_with_epoch_collaborative_lazy().map(|(&m, p, v)| (m, p, v));
+        self.finish_collaborative_dcache(res, true, producers, read)
+    }
+
+    #[inline]
+    fn finish_collaborative_dcache<P, R, F>(
+        &mut self,
+        res: Result<(InternalMessage<DCacheMsg<T>>, usize, u64), ReadError>,
+        lazy: bool,
         producers: &mut P,
         mut read: F,
     ) -> Option<DCacheRead<InternalMessage<T>, R>>
@@ -607,8 +676,8 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
         P: SpineProducers,
         F: FnMut(&InternalMessage<T>, &[u8], &mut P) -> R,
     {
-        Some(match self.inner.try_consume_with_epoch_collaborative() {
-            Ok((&msg, slot_pos, slot_ver)) => {
+        Some(match res {
+            Ok((msg, slot_pos, slot_ver)) => {
                 let ingestion_t = msg.ingestion_time();
                 *producers.timestamp_mut().ingestion_t_mut() = ingestion_t;
                 let dref = msg.data().dref;
@@ -629,7 +698,11 @@ impl<T: 'static + Copy> SpineDCacheConsumer<T> {
                 DCacheRead::Ok((user_msg, extracted))
             }
             Err(ReadError::SpedPast) => {
-                self.inner.recover_collaborative_after_error();
+                if lazy {
+                    self.inner.recover_collaborative_lazy_after_error();
+                } else {
+                    self.inner.recover_collaborative_after_error();
+                }
                 DCacheRead::SpedPast
             }
             Err(ReadError::Empty) => return None,

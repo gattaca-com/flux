@@ -32,7 +32,13 @@ impl<T> TruncatingVec<T> {
     }
 
     pub fn clear(&mut self) {
-        let median = self.record(self.vec.len());
+        self.clear_recording(self.vec.len());
+    }
+
+    /// Clears the buffer while recording `len` as the fill length, for callers
+    /// that reserve uninitialized working capacity past `self.len()`.
+    pub fn clear_recording(&mut self, len: usize) {
+        let median = self.record(len);
         self.vec.clear();
         if self.vec.capacity() > 2 * median {
             self.vec.shrink_to(median);
