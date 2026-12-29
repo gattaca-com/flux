@@ -1115,7 +1115,8 @@ impl<T: Copy> ConsumerBare<T> {
     /// Nonblocking consume returning either Ok(()) or a `ReadError`
     #[inline]
     pub fn try_consume(&mut self, el: &mut T) -> Result<(), ReadError> {
-        self.try_consume_uninit(crate::seqlock::place(el))
+        // SAFETY: `el` may hold torn bytes only on `Err`; not read as `T` then.
+        self.try_consume_uninit(unsafe { crate::seqlock::place(el) })
     }
 
     #[inline]
@@ -1130,7 +1131,8 @@ impl<T: Copy> ConsumerBare<T> {
     /// consumed slot.
     #[inline]
     pub fn try_consume_with_epoch(&mut self, el: &mut T) -> Result<(usize, u64), ReadError> {
-        self.try_consume_with_epoch_uninit(crate::seqlock::place(el))
+        // SAFETY: `el` may hold torn bytes only on `Err`; not read as `T` then.
+        self.try_consume_with_epoch_uninit(unsafe { crate::seqlock::place(el) })
     }
 
     #[inline]
@@ -1152,14 +1154,6 @@ impl<T: Copy> ConsumerBare<T> {
     #[inline]
     pub fn try_consume_collaborative_lazy(&mut self, el: &mut T) -> Result<(), ReadError> {
         self.try_consume_with_epoch_collaborative_lazy(el).map(|_| ())
-    }
-
-    #[inline]
-    fn try_consume_collaborative_lazy_uninit(
-        &mut self,
-        el: &mut MaybeUninit<T>,
-    ) -> Result<(), ReadError> {
-        self.try_consume_with_epoch_collaborative_lazy_uninit(el).map(|_| ())
     }
 
     #[cold]
@@ -1193,7 +1187,8 @@ impl<T: Copy> ConsumerBare<T> {
         &mut self,
         el: &mut T,
     ) -> Result<(usize, u64), ReadError> {
-        self.try_consume_with_epoch_collaborative_lazy_uninit(crate::seqlock::place(el))
+        // SAFETY: `el` may hold torn bytes only on `Err`; not read as `T` then.
+        self.try_consume_with_epoch_collaborative_lazy_uninit(unsafe { crate::seqlock::place(el) })
     }
 
     #[inline]
@@ -1462,8 +1457,8 @@ impl<T: 'static + Copy> Consumer<T> {
     where
         F: FnMut(&mut T),
     {
-        match self.bare.try_consume_collaborative_lazy_uninit(&mut self.message) {
-            Ok(()) => {
+        match self.bare.try_consume_with_epoch_collaborative_lazy_uninit(&mut self.message) {
+            Ok(_) => {
                 f(unsafe { self.message.assume_init_mut() });
                 true
             }

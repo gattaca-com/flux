@@ -7,9 +7,14 @@ use std::{
 
 use crate::error::{EmptyError, ReadError};
 
+/// # Safety
+/// The callee may write non-`T` / torn bytes into the returned place only when
+/// it returns `Err`; the caller must not read `*val` as a valid `T` after an
+/// `Err`.
 #[inline]
-pub(crate) fn place<T: Copy>(message: &mut T) -> &mut MaybeUninit<T> {
-    unsafe { &mut *std::ptr::from_mut(message).cast::<MaybeUninit<T>>() }
+pub(crate) unsafe fn place<T: Copy>(val: &mut T) -> &mut MaybeUninit<T> {
+    // SAFETY: `MaybeUninit<T>` has the same layout as `T`; the borrow is unique.
+    unsafe { &mut *std::ptr::from_mut(val).cast::<MaybeUninit<T>>() }
 }
 
 /// A sequential lock. Use a `ArcSwap` if you want something similar in
@@ -49,7 +54,8 @@ impl<T: Copy> Seqlock<T> {
         result: &mut T,
         expected_version: u64,
     ) -> Result<(), ReadError> {
-        self.read_with_version_uninit(place(result), expected_version)
+        // SAFETY: `result` may hold torn bytes only on `Err`; not read as `T` then.
+        self.read_with_version_uninit(unsafe { place(result) }, expected_version)
     }
 
     #[inline(never)]
@@ -93,7 +99,8 @@ impl<T: Copy> Seqlock<T> {
 
     #[inline]
     pub fn read(&self, result: &mut T) -> Result<(), EmptyError> {
-        self.read_uninit(place(result))
+        // SAFETY: `result` may hold torn bytes only on `Err`; not read as `T` then.
+        self.read_uninit(unsafe { place(result) })
     }
 
     #[inline(never)]
