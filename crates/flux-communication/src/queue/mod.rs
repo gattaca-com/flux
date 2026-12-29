@@ -1377,7 +1377,6 @@ impl<T: 'static + Copy> Consumer<T> {
         loop {
             match self.bare.try_consume_uninit(&mut self.message) {
                 Ok(()) => {
-                    // SAFETY: `try_consume_uninit` initialized `self.message`.
                     f(unsafe { self.message.assume_init_mut() });
                     return true;
                 }
@@ -1396,7 +1395,6 @@ impl<T: 'static + Copy> Consumer<T> {
     {
         match self.bare.try_consume_last_uninit(&mut self.message) {
             Ok(()) => {
-                // SAFETY: `try_consume_last_uninit` initialized `self.message`.
                 f(unsafe { self.message.assume_init_mut() });
                 true
             }
@@ -1442,7 +1440,6 @@ impl<T: 'static + Copy> Consumer<T> {
             .read_with_version_uninit(&mut self.message, self.bare.expected_version)
         {
             Ok(()) => {
-                // SAFETY: `read_with_version_uninit` initialized `self.message`.
                 f(unsafe { self.message.assume_init_mut() });
                 self.bare.acquire_next_slot();
                 true
@@ -1467,7 +1464,6 @@ impl<T: 'static + Copy> Consumer<T> {
     {
         match self.bare.try_consume_collaborative_lazy_uninit(&mut self.message) {
             Ok(()) => {
-                // SAFETY: `try_consume_collaborative_lazy_uninit` initialized `self.message`.
                 f(unsafe { self.message.assume_init_mut() });
                 true
             }
@@ -1486,7 +1482,6 @@ impl<T: 'static + Copy> Consumer<T> {
     #[inline]
     pub fn try_consume_with_epoch(&mut self) -> Result<(&T, usize, u64), ReadError> {
         let (pos, ver) = self.bare.try_consume_with_epoch_uninit(&mut self.message)?;
-        // SAFETY: `try_consume_with_epoch_uninit` initialized `self.message`.
         Ok((unsafe { self.message.assume_init_ref() }, pos, ver))
     }
 
@@ -1497,7 +1492,6 @@ impl<T: 'static + Copy> Consumer<T> {
         let slot_ver = self.bare.expected_version;
         self.bare.queue.consume_uninit(&mut self.message, slot_pos, slot_ver)?;
         self.bare.acquire_next_slot();
-        // SAFETY: `consume_uninit` initialized `self.message`.
         Ok((unsafe { self.message.assume_init_ref() }, slot_pos, slot_ver))
     }
 
@@ -1509,8 +1503,6 @@ impl<T: 'static + Copy> Consumer<T> {
     ) -> Result<(&T, usize, u64), ReadError> {
         let (slot_pos, slot_ver) =
             self.bare.try_consume_with_epoch_collaborative_lazy_uninit(&mut self.message)?;
-        // SAFETY: `try_consume_with_epoch_collaborative_lazy_uninit` initialized
-        // `self.message`.
         Ok((unsafe { self.message.assume_init_ref() }, slot_pos, slot_ver))
     }
 
