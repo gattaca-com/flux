@@ -61,8 +61,7 @@ impl<T: Copy> Seqlock<T> {
         expected_version: u64,
     ) -> Result<(), ReadError> {
         *result = unsafe { *self.data.get() };
-        // Keeps the data reads before the version re-check. What we ideally want is
-        // a load(Release), but the Release ordering is not available on loads.
+        // Order payload reads before the version re-check.
         fence(Ordering::Acquire);
         let v2 = self.version.load(Ordering::Relaxed);
         if v2 == expected_version { Ok(()) } else { Err(ReadError::SpedPast) }
@@ -86,8 +85,7 @@ impl<T: Copy> Seqlock<T> {
             unsafe {
                 *result = *self.data.get();
             }
-            // Keeps the data reads before the version re-check. What we ideally want is
-            // a load(Release), but the Release ordering is not available on loads.
+            // Order payload reads before the version re-check.
             fence(Ordering::Acquire);
             let v2 = self.version.load(Ordering::Relaxed);
             if v1 == v2 && v1 & 1 == 0 {
@@ -113,9 +111,7 @@ impl<T: Copy> Seqlock<T> {
         // which will force readers to spin until we finish writing.
         let v = self.version.load(Ordering::Relaxed);
         self.version.store(v.wrapping_add(1), Ordering::Relaxed);
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
+        // Order the odd-version store before payload writes.
         fence(Ordering::Release);
         unsafe { *self.data.get() = *data };
         // unsafe {asm!("sti");}
@@ -126,9 +122,7 @@ impl<T: Copy> Seqlock<T> {
     pub fn write_unpoison(&self, data: &T) {
         let v = self.version.load(Ordering::Relaxed);
         self.version.store(v.wrapping_add(v.wrapping_sub(1) & 1), Ordering::Relaxed);
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
+        // Order the odd-version store before payload writes.
         fence(Ordering::Release);
         if v > 1 {
             unsafe { *self.data.get() = *data };
@@ -146,9 +140,7 @@ impl<T: Copy> Seqlock<T> {
         while v & 1 == 1 {
             v = self.version.fetch_or(1, Ordering::AcqRel);
         }
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
+        // Order the odd-version store before payload writes.
         fence(Ordering::Release);
         if v > 1 {
             unsafe { *self.data.get() = *data };
@@ -171,9 +163,7 @@ impl<T: Copy> Seqlock<T> {
             return false;
         };
 
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
+        // Order the odd-version store before payload writes.
         fence(Ordering::Release);
         if v > 1 {
             unsafe { *self.data.get() = *data };
@@ -200,8 +190,7 @@ impl<T: Copy> Seqlock<T> {
                 continue;
             }
             let result = unsafe { *self.data.get() };
-            // Keeps the data reads before the version re-check. What we ideally want is
-            // a load(Release), but the Release ordering is not available on loads.
+            // Order payload reads before the version re-check.
             fence(Ordering::Acquire);
             let v2 = self.version.load(Ordering::Relaxed);
             if v1 == v2 {
