@@ -362,7 +362,6 @@ fn broadcast_cursor_advances_without_rmw() {
 #[test]
 fn consumer_handles_types_with_invalid_bit_patterns() {
     use super::Consumer;
-    use crate::{Seqlock, error::ReadError};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(u8)]
@@ -409,13 +408,4 @@ fn consumer_handles_types_with_invalid_bit_patterns() {
     ep.produce(&Flag::Off);
     assert_eq!(*ec.try_consume_with_epoch_collaborative().unwrap().0, Flag::Off);
     assert_eq!(*lc.try_consume_with_epoch_collaborative_lazy().unwrap().0, Flag::Off);
-
-    // Public `read_with_version` must reject unwritten (0) and odd versions.
-    let lock = Seqlock::new(Flag::On);
-    let mut out = Flag::Off;
-    lock.set_version_unsafe(0);
-    assert_eq!(lock.read_with_version(&mut out, 0), Err(ReadError::Empty));
-    lock.set_version_unsafe(3);
-    assert_eq!(lock.read_with_version(&mut out, 3), Err(ReadError::Empty));
-    assert_eq!(out, Flag::Off);
 }

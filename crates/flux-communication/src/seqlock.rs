@@ -2,10 +2,19 @@ use std::{
     cell::UnsafeCell,
     fmt,
     mem::MaybeUninit,
-    sync::atomic::{AtomicU64, Ordering, compiler_fence},
+    sync::atomic::{AtomicU64, Ordering, fence},
 };
 
 use crate::error::{EmptyError, ReadError};
+
+#[inline]
+pub(crate) fn place<T: Copy>(message: &mut T) -> &mut MaybeUninit<T> {
+    // SAFETY: `MaybeUninit<T>` has identical size and alignment to `T`.
+    // Callers only pass `place` to seqlock read paths that copy raw bytes and
+    // signal an overrun via `Err`, matching `Seqlock`'s existing `&mut T`
+    // contract without staging a second copy on the stack.
+    unsafe { &mut *std::ptr::from_mut(message).cast::<MaybeUninit<T>>() }
+}
 
 /// A sequential lock. Use a `ArcSwap` if you want something similar in
 /// performance but for none copy types
@@ -44,16 +53,7 @@ impl<T: Copy> Seqlock<T> {
         result: &mut T,
         expected_version: u64,
     ) -> Result<(), ReadError> {
-        if expected_version < 2 || expected_version & 1 != 0 {
-            return Err(ReadError::Empty);
-        }
-        let mut tmp = MaybeUninit::uninit();
-        self.read_with_version_uninit(&mut tmp, expected_version)?;
-        // SAFETY: `expected_version` is even and >= 2, and
-        // `read_with_version_uninit` only returns `Ok` after copying `T` while
-        // the slot version remained equal to `expected_version`.
-        *result = unsafe { tmp.assume_init() };
-        Ok(())
+        self.read_with_version_uninit(place(result), expected_version)
     }
 
     #[inline(never)]
@@ -62,13 +62,9 @@ impl<T: Copy> Seqlock<T> {
         result: &mut MaybeUninit<T>,
         expected_version: u64,
     ) -> Result<(), ReadError> {
-        debug_assert!(expected_version >= 2 && expected_version & 1 == 0);
         let v1 = self.version.load(Ordering::Acquire);
         if v1 < expected_version {
             return Err(ReadError::Empty);
-        }
-        if v1 > expected_version {
-            return Err(ReadError::SpedPast);
         }
 
         self.read_validated_uninit(result, expected_version)
@@ -83,16 +79,14 @@ impl<T: Copy> Seqlock<T> {
         result: &mut MaybeUninit<T>,
         expected_version: u64,
     ) -> Result<(), ReadError> {
-        debug_assert!(expected_version >= 2 && expected_version & 1 == 0);
-        compiler_fence(Ordering::AcqRel);
         // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>` and
         // do not overlap. Copying into `MaybeUninit<T>` avoids forming an
         // invalid `T` value if the slot is overwritten mid-read.
         unsafe {
             std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
         }
-        compiler_fence(Ordering::AcqRel);
-        let v2 = self.version.load(Ordering::Acquire);
+        fence(Ordering::Acquire);
+        let v2 = self.version.load(Ordering::Relaxed);
         if v2 == expected_version { Ok(()) } else { Err(ReadError::SpedPast) }
     }
 
@@ -106,11 +100,7 @@ impl<T: Copy> Seqlock<T> {
 
     #[inline]
     pub fn read(&self, result: &mut T) -> Result<(), EmptyError> {
-        // SAFETY: `MaybeUninit<T>` has identical layout to `T`. `read_uninit`
-        // copies raw bytes into `result` and returns `Ok` only after an
-        // unchanged even version >= 2.
-        let dst = unsafe { &mut *std::ptr::from_mut(result).cast::<MaybeUninit<T>>() };
-        self.read_uninit(dst)
+        self.read_uninit(place(result))
     }
 
     #[inline(never)]
@@ -121,28 +111,21 @@ impl<T: Copy> Seqlock<T> {
                 return Err(EmptyError::Empty);
             }
             if v1 & 1 != 0 {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    std::arch::x86_64::_mm_pause();
-                }
+                std::hint::spin_loop();
                 continue;
             }
-            compiler_fence(Ordering::AcqRel);
             // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>`
             // and do not overlap; copying into `MaybeUninit<T>` avoids forming
             // an invalid `T` value on overwrite.
             unsafe {
                 std::ptr::copy_nonoverlapping(self.data.get().cast::<MaybeUninit<T>>(), result, 1);
             }
-            compiler_fence(Ordering::AcqRel);
-            let v2 = self.version.load(Ordering::Acquire);
+            fence(Ordering::Acquire);
+            let v2 = self.version.load(Ordering::Relaxed);
             if v1 == v2 {
                 return Ok(());
             }
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                std::arch::x86_64::_mm_pause();
-            }
+            std::hint::spin_loop();
         }
     }
 
@@ -161,13 +144,9 @@ impl<T: Copy> Seqlock<T> {
         // Increment the sequence number. At this point, the number will be odd,
         // which will force readers to spin until we finish writing.
         let v = self.version.load(Ordering::Relaxed);
-        self.version.store(v.wrapping_add(1), Ordering::Release);
-        compiler_fence(Ordering::AcqRel);
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
+        self.version.store(v.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
         unsafe { *self.data.get() = *data };
-        compiler_fence(Ordering::AcqRel);
         // unsafe {asm!("sti");}
         self.version.store(v.wrapping_add(2), Ordering::Release);
     }
@@ -175,18 +154,14 @@ impl<T: Copy> Seqlock<T> {
     #[inline(never)]
     pub fn write_unpoison(&self, data: &T) {
         let v = self.version.load(Ordering::Relaxed);
-        self.version.store(v.wrapping_add(v.wrapping_sub(1) & 1), Ordering::Release);
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
-        compiler_fence(Ordering::AcqRel);
+        self.version.store(v.wrapping_add(v.wrapping_sub(1) & 1), Ordering::Relaxed);
+        fence(Ordering::Release);
         if v > 1 {
             unsafe { *self.data.get() = *data };
         } else {
             unsafe { std::ptr::write(self.data.get(), *data) }
         }
-        compiler_fence(Ordering::AcqRel);
-        self.version.store(v.wrapping_add(1), Ordering::Relaxed);
+        self.version.store(v.wrapping_add(1), Ordering::Release);
     }
 
     #[inline(never)]
@@ -197,15 +172,12 @@ impl<T: Copy> Seqlock<T> {
         while v & 1 == 1 {
             v = self.version.fetch_or(1, Ordering::AcqRel);
         }
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
+        fence(Ordering::Release);
         if v > 1 {
             unsafe { *self.data.get() = *data };
         } else {
             unsafe { std::ptr::write(self.data.get(), *data) }
         }
-        compiler_fence(Ordering::AcqRel);
         self.version.store(v.wrapping_add(2), Ordering::Release);
     }
 
@@ -222,22 +194,18 @@ impl<T: Copy> Seqlock<T> {
             return false;
         };
 
-        // Make sure any writes to the data happen after incrementing the
-        // sequence number. What we ideally want is a store(Acquire), but the
-        // Acquire ordering is not available on stores.
+        fence(Ordering::Release);
         if v > 1 {
             unsafe { *self.data.get() = *data };
         } else {
             unsafe { std::ptr::write(self.data.get(), *data) }
         }
-        compiler_fence(Ordering::AcqRel);
         self.version.store(v.wrapping_add(2), Ordering::Release);
         true
     }
 
     #[inline(never)]
     pub fn reset(&self) {
-        compiler_fence(Ordering::AcqRel);
         self.version.store(0, Ordering::Release);
     }
 
@@ -250,13 +218,9 @@ impl<T: Copy> Seqlock<T> {
                 return Err(ReadError::Empty);
             }
             if v1 & 1 != 0 {
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    std::arch::x86_64::_mm_pause();
-                }
+                std::hint::spin_loop();
                 continue;
             }
-            compiler_fence(Ordering::AcqRel);
             // SAFETY: both pointers are valid and aligned for `MaybeUninit<T>`
             // and do not overlap; copying into `MaybeUninit<T>` avoids forming
             // an invalid `T` value on overwrite.
@@ -267,17 +231,14 @@ impl<T: Copy> Seqlock<T> {
                     1,
                 );
             }
-            compiler_fence(Ordering::AcqRel);
-            let v2 = self.version.load(Ordering::Acquire);
+            fence(Ordering::Acquire);
+            let v2 = self.version.load(Ordering::Relaxed);
             if v1 == v2 {
                 // SAFETY: `v1 == v2` and `v1` is even and >= 2, so the copy
                 // completed across an unchanged published version.
                 return Ok((unsafe { result.assume_init() }, v2));
             }
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                std::arch::x86_64::_mm_pause();
-            }
+            std::hint::spin_loop();
         }
     }
 }

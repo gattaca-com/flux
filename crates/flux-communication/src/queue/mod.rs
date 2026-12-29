@@ -1115,11 +1115,7 @@ impl<T: Copy> ConsumerBare<T> {
     /// Nonblocking consume returning either Ok(()) or a `ReadError`
     #[inline]
     pub fn try_consume(&mut self, el: &mut T) -> Result<(), ReadError> {
-        let mut tmp = MaybeUninit::uninit();
-        self.try_consume_uninit(&mut tmp)?;
-        // SAFETY: `try_consume_uninit` writes a validated `T` before returning `Ok`.
-        *el = unsafe { tmp.assume_init() };
-        Ok(())
+        self.try_consume_uninit(crate::seqlock::place(el))
     }
 
     #[inline]
@@ -1134,12 +1130,7 @@ impl<T: Copy> ConsumerBare<T> {
     /// consumed slot.
     #[inline]
     pub fn try_consume_with_epoch(&mut self, el: &mut T) -> Result<(usize, u64), ReadError> {
-        let mut tmp = MaybeUninit::uninit();
-        let res = self.try_consume_with_epoch_uninit(&mut tmp)?;
-        // SAFETY: `try_consume_with_epoch_uninit` writes a validated `T` before
-        // returning `Ok`.
-        *el = unsafe { tmp.assume_init() };
-        Ok(res)
+        self.try_consume_with_epoch_uninit(crate::seqlock::place(el))
     }
 
     #[inline]
@@ -1202,12 +1193,7 @@ impl<T: Copy> ConsumerBare<T> {
         &mut self,
         el: &mut T,
     ) -> Result<(usize, u64), ReadError> {
-        let mut tmp = MaybeUninit::uninit();
-        let res = self.try_consume_with_epoch_collaborative_lazy_uninit(&mut tmp)?;
-        // SAFETY: `try_consume_with_epoch_collaborative_lazy_uninit` writes a
-        // validated `T` before returning `Ok`.
-        *el = unsafe { tmp.assume_init() };
-        Ok(res)
+        self.try_consume_with_epoch_collaborative_lazy_uninit(crate::seqlock::place(el))
     }
 
     #[inline]
