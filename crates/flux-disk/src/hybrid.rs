@@ -72,7 +72,7 @@ impl Hybrid {
     }
 
     #[inline(never)]
-    pub(crate) fn wait(&self) -> io::Result<()> {
+    pub(crate) fn wait(&mut self) -> io::Result<()> {
         self.ring.submit()?;
         emulation::wait_readable(self.as_raw_fd())
     }

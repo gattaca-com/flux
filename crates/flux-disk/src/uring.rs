@@ -67,8 +67,16 @@ impl Uring {
     }
 
     #[inline]
-    pub(crate) fn submit(&self) -> io::Result<usize> {
-        self.0.submit()
+    pub(crate) fn submit(&mut self) -> io::Result<usize> {
+        let mut total = 0;
+        while !self.0.submission().is_empty() {
+            match self.0.submit() {
+                Ok(0) => return Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+                Ok(n) => total += n,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(total)
     }
 
     pub(crate) fn submit_and_wait(&self, want: usize) -> io::Result<usize> {

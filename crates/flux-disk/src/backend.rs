@@ -148,7 +148,7 @@ impl Backend {
 
     /// Blocks until a completion can be reaped; the ring first submits what
     /// was pushed.
-    pub(crate) fn wait(&self) -> io::Result<()> {
+    pub(crate) fn wait(&mut self) -> io::Result<()> {
         match self {
             Self::Uring(ring) => ring.submit_and_wait(1).map(drop),
             Self::Emulated(emulation) => emulation.wait(),

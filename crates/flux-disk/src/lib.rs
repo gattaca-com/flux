@@ -469,6 +469,8 @@ pub struct DiskIo {
     /// first on the next poll.
     stalled: Vec<u64>,
     completions: Vec<(u64, i32)>,
+    /// Next unprocessed CQE index in `completions` (survives callback unwind).
+    completions_cursor: usize,
     buffer_pool: Vec<Vec<u8>>,
     next_token: usize,
     next_operation_id: u64,
@@ -533,6 +535,7 @@ impl DiskIo {
             pending_count: 0,
             stalled: Vec::new(),
             completions: Vec::with_capacity(INITIAL_IN_FLIGHT_CAPACITY),
+            completions_cursor: 0,
             buffer_pool: Vec::new(),
             next_token: 0,
             next_operation_id: 0,
@@ -1177,7 +1180,7 @@ impl DiskIo {
                 // SAFETY: `have < wanted <= buf.capacity()`, so the pointer
                 // stays inside the buffer's allocation.
                 let ptr = unsafe { buf.as_mut_ptr().add(*have) };
-                Op::Read { fd, ptr, len: chunk, offset: *offset + *have as u64 }
+                Op::Read { fd, ptr, len: chunk, offset: offset.wrapping_add(*have as u64) }
             }
             InFlightOp::ReadInto { target, offset, wanted, have } => {
                 let fd = fd.expect("read dispatched without an open fd");
@@ -1185,7 +1188,7 @@ impl DiskIo {
                 // SAFETY: `have < wanted`, and the caller of `read_at_into`
                 // keeps `wanted` bytes at the target valid.
                 let ptr = unsafe { target.0.add(*have) };
-                Op::Read { fd, ptr, len: chunk, offset: *offset + *have as u64 }
+                Op::Read { fd, ptr, len: chunk, offset: offset.wrapping_add(*have as u64) }
             }
             InFlightOp::WriteFrom { source, offset, len, written } => {
                 let fd = fd.expect("write dispatched without an open fd");
@@ -1193,7 +1196,7 @@ impl DiskIo {
                 // SAFETY: `written < len`, and the caller of `write_at_from`
                 // keeps `len` bytes at the source valid.
                 let ptr = unsafe { source.0.add(*written) };
-                Op::Write { fd, ptr, len: chunk, offset: *offset + *written as u64 }
+                Op::Write { fd, ptr, len: chunk, offset: offset.wrapping_add(*written as u64) }
             }
             InFlightOp::Statx { statx, .. } | InFlightOp::FileLen { statx } => {
                 let fd = fd.expect("statx dispatched without an open fd");
@@ -1205,7 +1208,7 @@ impl DiskIo {
                 // SAFETY: `written < buf.len()`, so the pointer stays inside
                 // the buffer's allocation.
                 let ptr = unsafe { buf.as_ptr().add(*written) };
-                Op::Write { fd, ptr, len: chunk, offset: *offset + *written as u64 }
+                Op::Write { fd, ptr, len: chunk, offset: offset.wrapping_add(*written as u64) }
             }
             InFlightOp::Sync { data_only, .. } => {
                 let fd = fd.expect("sync dispatched without an open fd");
@@ -1280,13 +1283,30 @@ impl DiskIo {
     where
         F: for<'a> FnMut(DiskEvent<'a>),
     {
-        let mut completions = std::mem::take(&mut self.completions);
-        completions.clear();
-        self.backend.reap(&mut completions);
-        for &(user_data, result) in &completions {
+        // Appends after any completions a callback unwind left unprocessed.
+        self.backend.reap(&mut self.completions);
+        while let Some((user_data, result)) = self.next_completion() {
             self.complete(user_data, result, handler);
         }
-        self.completions = completions;
+    }
+
+    /// Advances past the next reaped completion; resets the buffer once empty.
+    #[inline]
+    fn next_completion(&mut self) -> Option<(u64, i32)> {
+        let Some(&completion) = self.completions.get(self.completions_cursor) else {
+            self.completions.clear();
+            self.completions_cursor = 0;
+            return None;
+        };
+        self.completions_cursor += 1;
+        Some(completion)
+    }
+
+    fn rearm_slot(&mut self, slot: usize, entry: InFlight) {
+        debug_assert!(self.slab[slot].is_none());
+        self.slab[slot] = Some(entry);
+        self.in_flight_count += 1;
+        self.push_slot(slot as u64);
     }
 
     fn complete<F>(&mut self, user_data: u64, result: i32, handler: &mut F)
@@ -1298,6 +1318,7 @@ impl DiskIo {
             flux_utils::safe_panic!("disk io completion for vacant slot {slot}");
             return;
         };
+        self.in_flight_count -= 1;
         // Closes are never retried: Linux releases the descriptor even when
         // `close` reports `EINTR`, so a retry could close an unrelated,
         // reused descriptor.
@@ -1305,15 +1326,13 @@ impl DiskIo {
             matches!(-result, libc::EINTR | libc::EAGAIN) &&
             !matches!(entry.op, InFlightOp::Close)
         {
-            self.slab[slot] = Some(entry);
-            self.push_slot(user_data);
+            self.rearm_slot(slot, entry);
             return;
         }
         let token = entry.file;
         let Some(file_index) = self.files.iter().position(|file| file.token == token) else {
             flux_utils::safe_panic!("disk io completion for retired file token {token:?}");
             self.free_slots.push(slot);
-            self.in_flight_count = self.in_flight_count.saturating_sub(1);
             return;
         };
         match entry.op {
@@ -1375,6 +1394,7 @@ impl DiskIo {
             }
             InFlightOp::Close => {
                 self.finish_op(slot, file_index);
+                self.remove_file(file_index);
                 // The descriptor is released even when `close` is interrupted.
                 if result >= 0 || -result == libc::EINTR {
                     handler(DiskEvent::Closed { file: token });
@@ -1387,7 +1407,6 @@ impl DiskIo {
                         error,
                     });
                 }
-                self.remove_file(file_index);
             }
         }
     }
@@ -1457,8 +1476,11 @@ impl DiskIo {
             handler(DiskEvent::Opened { file: token });
         } else {
             let error = io::Error::from_raw_os_error(-result);
+            let queued = std::mem::take(&mut self.files[file_index].queue);
+            self.pending_count -= queued.len();
+            let file = self.remove_file(file_index);
             warn!(
-                path = %self.files[file_index].path.display(),
+                path = %file.path.display(),
                 %error,
                 "couldn't open file"
             );
@@ -1468,8 +1490,7 @@ impl DiskIo {
                 operation_id: None,
                 error,
             });
-            self.fail_queued(file_index, handler);
-            self.remove_file(file_index);
+            self.fail_queued(token, queued, handler);
         }
     }
 
@@ -1497,18 +1518,12 @@ impl DiskIo {
         let wanted = Self::read_to_end_len(file_len, offset);
         let token = self.files[file_index].token;
         let slot = user_data as usize;
-        self.slab[slot] = Some(InFlight {
+        let owned = buf.is_some();
+        let buf = self.read_buffer(buf, wanted);
+        self.rearm_slot(slot, InFlight {
             file: token,
-            op: InFlightOp::Read {
-                owned: buf.is_some(),
-                buf: self.read_buffer(buf, wanted),
-                offset,
-                wanted,
-                have: 0,
-                to_end: true,
-            },
+            op: InFlightOp::Read { owned, buf, offset, wanted, have: 0, to_end: true },
         });
-        self.push_slot(user_data);
     }
 
     /// The caller's buffer, cleared, else one from the pool; either with room
@@ -1555,8 +1570,7 @@ impl DiskIo {
                 let have = have + result as usize;
                 if result > 0 && have < wanted {
                     let op = InFlightOp::ReadInto { target, offset, wanted, have };
-                    self.slab[slot] = Some(InFlight { file, op });
-                    self.push_slot(user_data);
+                    self.rearm_slot(slot, InFlight { file, op });
                     return;
                 }
                 self.finish_op(slot, file_index);
@@ -1576,8 +1590,7 @@ impl DiskIo {
                 let written = written + result as usize;
                 if written < len {
                     let op = InFlightOp::WriteFrom { source, offset, len, written };
-                    self.slab[slot] = Some(InFlight { file, op });
-                    self.push_slot(user_data);
+                    self.rearm_slot(slot, InFlight { file, op });
                     return;
                 }
                 self.finish_op(slot, file_index);
@@ -1649,11 +1662,10 @@ impl DiskIo {
                         wanted = wanted.saturating_mul(2);
                         buf.reserve(wanted - buf.len());
                     }
-                    self.slab[slot] = Some(InFlight {
+                    self.rearm_slot(slot, InFlight {
                         file: token,
                         op: InFlightOp::Read { buf, offset, wanted, have, to_end, owned },
                     });
-                    self.push_slot(user_data);
                 }
             }
             InFlightOp::Write { buf, offset, written, owned } => {
@@ -1684,11 +1696,10 @@ impl DiskIo {
                     handler(DiskEvent::Written { file: token, offset, len: buf.len() });
                     self.recycle(buf);
                 } else {
-                    self.slab[slot] = Some(InFlight {
+                    self.rearm_slot(slot, InFlight {
                         file: token,
                         op: InFlightOp::Write { buf, offset, written, owned },
                     });
-                    self.push_slot(user_data);
                 }
             }
             _ => unreachable!("complete_transfer only receives reads and writes"),
@@ -1701,16 +1712,13 @@ impl DiskIo {
         if self.files[file_index].in_flight == 0 {
             self.files[file_index].exclusive_in_flight = false;
         }
-        self.in_flight_count -= 1;
     }
 
-    fn fail_queued<F>(&mut self, file_index: usize, handler: &mut F)
+    fn fail_queued<F>(&mut self, token: FileToken, mut queued: VecDeque<PendingOp>, handler: &mut F)
     where
         F: for<'a> FnMut(DiskEvent<'a>),
     {
-        let token = self.files[file_index].token;
-        while let Some(op) = self.files[file_index].queue.pop_front() {
-            self.pending_count -= 1;
+        while let Some(op) = queued.pop_front() {
             let error = io::Error::from_raw_os_error(libc::EBADF);
             let (failed, operation_id) = match op {
                 PendingOp::Read { offset, buf: Some(mut buf), .. } |
@@ -1755,12 +1763,12 @@ impl DiskIo {
         }
     }
 
-    fn remove_file(&mut self, file_index: usize) {
+    fn remove_file(&mut self, file_index: usize) -> File {
         let file = &self.files[file_index];
         flux_utils::safe_assert!(file.in_flight == 0);
         flux_utils::safe_assert!(!file.exclusive_in_flight);
         flux_utils::safe_assert!(file.queue.is_empty());
-        self.files.swap_remove(file_index);
+        self.files.swap_remove(file_index)
     }
 }
 
@@ -1790,6 +1798,23 @@ impl AsRawFd for DiskIo {
     }
 }
 
+impl DiskIo {
+    fn drop_completion(&mut self, user_data: u64, result: i32) {
+        let Some(entry) = self.slab.get_mut(user_data as usize).and_then(Option::take) else {
+            return;
+        };
+        self.in_flight_count -= 1;
+        let fd = match entry.op {
+            InFlightOp::Close => None,
+            InFlightOp::Open { .. } if result >= 0 => Some(result),
+            _ => return,
+        };
+        if let Some(file) = self.files.iter_mut().find(|file| file.token == entry.file) {
+            file.fd = fd;
+        }
+    }
+}
+
 impl Drop for DiskIo {
     fn drop(&mut self) {
         // Stalled continuations, and operations the backend never handed on,
@@ -1800,35 +1825,57 @@ impl Drop for DiskIo {
                 self.in_flight_count -= 1;
             }
         }
-        // The kernel or a worker writes into slab-owned buffers, so wait for
-        // every operation handed on. Regular-file operations always complete;
-        // this is bounded by device latency.
+
+        // The kernel or a worker writes into slab-owned or caller-owned buffers,
+        // so wait for every operation handed on. Regular-file operations always
+        // complete; this is bounded by device latency.
         while self.in_flight_count > 0 {
-            let mut completions = std::mem::take(&mut self.completions);
-            completions.clear();
-            self.backend.reap(&mut completions);
-            for &(user_data, _) in &completions {
-                let Some(entry) = self.slab[user_data as usize].take() else { continue };
-                self.in_flight_count -= 1;
-                if matches!(entry.op, InFlightOp::Close) &&
-                    let Some(file) = self.files.iter_mut().find(|file| file.token == entry.file)
-                {
-                    file.fd = None;
-                }
+            self.backend.reap(&mut self.completions);
+            while let Some((user_data, result)) = self.next_completion() {
+                self.drop_completion(user_data, result);
             }
-            self.completions = completions;
             if self.in_flight_count == 0 {
                 break;
             }
             match self.backend.wait() {
                 Ok(()) => {}
-                Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                    ) =>
+                {
+                    std::thread::yield_now();
+                }
                 Err(err) => {
+                    if self.slab.iter().flatten().any(|entry| {
+                        matches!(
+                            entry.op,
+                            InFlightOp::ReadInto { .. } | InFlightOp::WriteFrom { .. }
+                        )
+                    }) {
+                        // Caller-owned buffers are still live in the kernel/workers; abort even if
+                        // logging panics.
+                        struct AbortOnDrop;
+                        impl Drop for AbortOnDrop {
+                            fn drop(&mut self) {
+                                std::process::abort();
+                            }
+                        }
+                        let _abort = AbortOnDrop;
+                        tracing::error!(
+                            ?err,
+                            "couldn't drain disk io with caller-owned memory in flight; aborting"
+                        );
+                        std::process::abort();
+                    }
+                    // Leak slab before logging so a panicking subscriber cannot free in-flight
+                    // buffers.
+                    std::mem::forget(std::mem::take(&mut self.slab));
                     warn!(
                         ?err,
                         "couldn't drain disk io; leaking in-flight buffers and descriptors"
                     );
-                    std::mem::forget(std::mem::take(&mut self.slab));
                     // A worker may still use a descriptor by its number,
                     // which closing would free for reuse.
                     return;
@@ -2077,7 +2124,6 @@ mod tests {
                 queue: std::collections::VecDeque::new(),
             });
             disk.slab.push(None);
-            disk.in_flight_count = 1;
 
             // Start from a deliberately stale size captured before the file grew.
             disk.start_read_to_end(0, 0, 0, Some(READ_TO_END_CHUNK as u64), None);
@@ -2533,7 +2579,6 @@ mod tests {
             let slot = disk.slab.len();
             disk.slab.push(None);
             disk.files[0].in_flight += 1;
-            disk.in_flight_count += 1;
             disk.start_read_to_end(slot as u64, 0, 0, None, None);
             let (dropped, done) = mpsc::channel();
             std::thread::spawn(move || {
@@ -2843,5 +2888,100 @@ mod tests {
         let mut events = Vec::new();
         let read = Ev::Read { file, offset: 0, payload: b"fallback".to_vec(), eof: false };
         drive(&mut disk, &mut events, |events| events.contains(&read));
+    }
+
+    #[test]
+    fn short_submit_does_not_strand_subsequent_sqes() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("ok.bin");
+        fs::write(&valid_path, b"hello").unwrap();
+
+        for make in BACKENDS {
+            let mut disk = make(DiskConfig::default());
+            let bad = disk.open("", OpenOptions::new().read(true)).unwrap();
+            let good = disk.open(&valid_path, OpenOptions::new().read(true)).unwrap();
+            assert!(disk.read_at(good, 0, 5));
+
+            let mut events = Vec::new();
+            let expected =
+                Ev::Read { file: good, offset: 0, payload: b"hello".to_vec(), eof: false };
+            drive(&mut disk, &mut events, |events| {
+                events.iter().any(
+                    |e| matches!(e, Ev::Failed { file, op: FailedOp::Open, .. } if *file == bad),
+                ) && events.contains(&expected)
+            });
+            assert!(disk.is_idle());
+        }
+    }
+
+    #[test]
+    fn drop_closes_reaped_open_file_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fd-leak.bin");
+        fs::write(&path, b"x").unwrap();
+        let canonical = fs::canonicalize(&path).unwrap();
+
+        for make in BACKENDS {
+            for _ in 0..16 {
+                let mut disk = make(DiskConfig::default());
+                for _ in 0..4 {
+                    disk.open(&path, OpenOptions::new().read(true)).unwrap();
+                }
+                disk.dispatch_pending();
+                disk.flush_submissions();
+                drop(disk);
+            }
+        }
+
+        let leaked = fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|entry| fs::read_link(entry.path()).ok().as_ref() == Some(&canonical))
+            .count();
+        assert_eq!(leaked, 0, "file descriptors leaked on Drop of unpolled Opens");
+    }
+
+    #[test]
+    fn callback_panic_does_not_deadlock_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unwind.bin");
+        fs::write(&path, b"0123456789abcdef").unwrap();
+
+        for make in BACKENDS {
+            let mut disk = make(DiskConfig::default());
+            let file = disk.open(&path, OpenOptions::new().read(true)).unwrap();
+            let mut events = Vec::new();
+            drive(&mut disk, &mut events, |e| e.contains(&Ev::Opened(file)));
+
+            for i in 0..4u64 {
+                assert!(disk.read_at(file, i * 4, 4));
+            }
+            disk.dispatch_pending();
+            disk.flush_submissions();
+            let deadline = StdInstant::now() + StdDuration::from_secs(5);
+            while StdInstant::now() < deadline && disk.completions.len() < 4 {
+                disk.backend.reap(&mut disk.completions);
+                if disk.completions.len() < 4 {
+                    let _ = disk.backend.wait();
+                }
+            }
+            assert_eq!(disk.completions.len(), 4);
+
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    disk.poll_with(|event| {
+                        if matches!(event, DiskEvent::Read { .. }) {
+                            panic!("intentional callback panic");
+                        }
+                    });
+                }));
+                let _ = tx.send(res.is_err());
+            });
+            let panicked = rx
+                .recv_timeout(StdDuration::from_secs(5))
+                .expect("Drop deadlocked after callback panic");
+            assert!(panicked);
+        }
     }
 }
