@@ -455,6 +455,10 @@ pub struct TimeKeeper {
     timer_data: TimerDatas,
     tile_metrics: TileMetricsView,
 
+    /// By shm object, because an opened queue stays mapped for the life of the
+    /// process and idle timers are rescanned.
+    opened_queues: HashMap<String, Queue<TimingMessage>>,
+
     pub timers: HashMap<String, TimerDataState>,
     pub timers_list_state: ListState,
 }
@@ -467,6 +471,7 @@ impl Default for TimeKeeper {
             clock_overhead: clock_overhead(),
             timer_data: TimerDatas::default(),
             tile_metrics: TileMetricsView::default(),
+            opened_queues: HashMap::default(),
             timers_list_state: ListState::default(),
             timers: HashMap::default(),
         }
@@ -596,6 +601,16 @@ impl TimeKeeper {
         }
     }
 
+    fn open_queue(&mut self, flink: &str) -> Option<Queue<TimingMessage>> {
+        let os_id = std::fs::read_to_string(flink).ok()?;
+        if let Some(queue) = self.opened_queues.get(&os_id) {
+            return Some(*queue);
+        }
+        let queue = Queue::try_open_shared(flink).ok()?;
+        self.opened_queues.insert(os_id, queue);
+        Some(queue)
+    }
+
     pub fn check_new_queues(&mut self, app_name: &str) {
         let queues_dir: &str = &shmem_dir_queues_string(app_name);
         let Ok(entries) = std::fs::read_dir(queues_dir) else {
@@ -605,13 +620,13 @@ impl TimeKeeper {
             let name = entry.path().as_os_str().to_str().unwrap().to_string();
             if let Some((_dir, real_name)) = name.split_once("latency-") {
                 if !self.timer_data.contains(real_name) {
-                    let Ok(latency_q) =
-                        Queue::try_open_shared(format!("{queues_dir}/latency-{real_name}"))
+                    let Some(latency_q) =
+                        self.open_queue(&format!("{queues_dir}/latency-{real_name}"))
                     else {
                         continue;
                     };
-                    let Ok(processing_q) =
-                        Queue::try_open_shared(format!("{queues_dir}/timing-{real_name}"))
+                    let Some(processing_q) =
+                        self.open_queue(&format!("{queues_dir}/timing-{real_name}"))
                     else {
                         continue;
                     };

@@ -49,13 +49,17 @@ fn wait_for_connection(
 }
 
 #[test]
-fn outbound_endpoint_reuses_telemetry_mappings_across_reconnects() {
+fn reconnects_reuse_telemetry_mappings() {
     let shmem = shmem_dir(APP_NAME);
     cleanup_shmem(&shmem);
 
     let addr = unused_addr();
     let mut network = Network::default();
-    let server_group = network.add_group(TcpGroupConfig { name: "server", ..Default::default() });
+    let server_group = network.add_group(TcpGroupConfig {
+        name: "server",
+        telemetry: NetworkTelemetry::Enabled { app_name: APP_NAME },
+        ..Default::default()
+    });
     let client_group = network.add_group(TcpGroupConfig {
         name: "client",
         reconnect_interval: flux_timing::Duration::from_millis(1),
