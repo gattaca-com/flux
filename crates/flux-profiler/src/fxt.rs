@@ -59,7 +59,6 @@ pub(super) fn write<'a>(
     let FlamegraphMeta { names, schema } = meta;
     let mut threads: Vec<_> = threads.collect();
     threads.sort_by(|a, b| a.name.cmp(b.name).then(a.tid.cmp(&b.tid)));
-    debug_assert!(threads.len() < 256, "thread ref is 8-bit");
 
     let mut fxt = Fxt::new(out);
     fxt.buf.extend_from_slice(MAGIC_NUMBER_RECORD);
@@ -74,7 +73,9 @@ pub(super) fn write<'a>(
         // thread idle over one dump would shift.
         let process_koid = t.id;
         let thread_koid = if t.tid != 0 { t.tid } else { t.id };
-        let index = i as u64 + 1; // 1-based thread-table index
+        // 1..=255 wraps safely because each thread's records immediately follow its
+        // rebinding.
+        let index = (i % 255) as u64 + 1;
         let name = fxt.intern(t.name);
         fxt.kernel_object(OBJ_PROCESS, process_koid, name, None);
         fxt.kernel_object(OBJ_THREAD, thread_koid, name, Some((process_arg, process_koid)));
@@ -127,17 +128,31 @@ fn should_emit<T: PartialEq>(samples: &[T], j: usize) -> bool {
 }
 
 const FLUSH_BYTES: usize = 64 << 10;
+/// Maximum UTF-8 bytes in one FXT string record: FXT specifies a 32,000-byte
+/// string limit (well within the 12-bit record size and 15-bit length fields).
+const MAX_STRING_BYTES: usize = 32_000;
+/// 15-bit indexed string refs span `1..=0x7fff` (0 = empty, bit 15 = inline).
+/// Reserve `0x7fff` as the overflow placeholder once `0x7ffe` strings exist.
+const MAX_INTERNED_STRINGS: usize = 0x7ffe;
+const OVERFLOW_STRING_INDEX: u16 = 0x7fff;
 
 struct Fxt<W: io::Write> {
     out: W,
     buf: Vec<u8>,
     strings: FxHashMap<String, u16>,
     frames: FxHashMap<u64, u16>,
+    overflow_emitted: bool,
 }
 
 impl<W: io::Write> Fxt<W> {
     fn new(out: W) -> Self {
-        Self { out, buf: Vec::new(), strings: FxHashMap::default(), frames: FxHashMap::default() }
+        Self {
+            out,
+            buf: Vec::new(),
+            strings: FxHashMap::default(),
+            frames: FxHashMap::default(),
+            overflow_emitted: false,
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -155,19 +170,30 @@ impl<W: io::Write> Fxt<W> {
         self.buf.resize(self.buf.len() + (8 - s.len() % 8) % 8, 0);
     }
 
-    /// Index of `s` in the string table, emitting its record on first use so it
-    /// precedes any reference. Indices are 1-based (0 means the empty string).
-    fn intern(&mut self, s: &str) -> u16 {
-        if let Some(&i) = self.strings.get(s) {
-            return i;
-        }
-        let index = self.strings.len() as u16 + 1;
-        debug_assert!(index < 0x8000, "string ref is 15-bit");
-        self.strings.insert(s.to_owned(), index);
+    fn emit_string(&mut self, index: u16, s: &str) {
         let size = 1 + s.len().div_ceil(8) as u64;
         // type 2, index [16:31), length [32:47).
         self.word(2 | (size << 4) | (u64::from(index) << 16) | ((s.len() as u64) << 32));
         self.string_bytes(s.as_bytes());
+    }
+
+    /// Index of `s` in the string table, emitting its record on first use so it
+    /// precedes any reference. Indices are 1-based (0 means the empty string).
+    fn intern(&mut self, s: &str) -> u16 {
+        let s = &s[..s.floor_char_boundary(MAX_STRING_BYTES)];
+        if let Some(&i) = self.strings.get(s) {
+            return i;
+        }
+        if self.strings.len() >= MAX_INTERNED_STRINGS {
+            if !self.overflow_emitted {
+                self.overflow_emitted = true;
+                self.emit_string(OVERFLOW_STRING_INDEX, "<string table full>");
+            }
+            return OVERFLOW_STRING_INDEX;
+        }
+        let index = self.strings.len() as u16 + 1;
+        self.strings.insert(s.to_owned(), index);
+        self.emit_string(index, s);
         index
     }
 
@@ -528,5 +554,58 @@ mod tests {
             .filter(|&(header, _)| header & 0xf == 4 && (header >> 16) & 0xf == COUNTER)
             .map(|(_, off)| (word(buf, off + 8), word(buf, off + 24)))
             .collect()
+    }
+
+    #[test]
+    fn fxt_handles_over_255_threads_overlong_names_and_string_table_cap() {
+        let mut names = FxHashMap::default();
+        names.insert(1, "span".to_owned());
+        let marks = [Mark::from_parts(1, 100, true), Mark::from_parts(1, 200, false)];
+        let thread_names: Vec<String> = (0..260).map(|i| format!("t{i:03}")).collect();
+        let threads = thread_names.iter().enumerate().map(|(i, name)| ThreadEvents {
+            name,
+            tid: (i + 1) as u64,
+            id: (i + 1) as u64,
+            marks: &marks,
+            perf: &[],
+            alloc: &[],
+            loss: Loss::default(),
+            last_written_ns: 0,
+        });
+        let meta = FlamegraphMeta { names, schema: Schema::empty() };
+        let buf = trace(threads, &meta, &SocketClocks::identity());
+        assert_eq!(framed_len(&buf), buf.len());
+        let thread_indices: Vec<u64> = records(&buf)
+            .filter(|&(h, _)| h & 0xf == 3)
+            .map(|(h, _)| {
+                assert_eq!(h >> 24, 0, "thread record index overflowed 8-bit field");
+                (h >> 16) & 0xff
+            })
+            .collect();
+        assert_eq!(thread_indices.len(), 260);
+        assert!(thread_indices.iter().all(|&idx| (1..=255).contains(&idx)));
+
+        let mut long_name = "a".repeat(super::MAX_STRING_BYTES - 1);
+        long_name.push('é');
+        long_name.push_str("tail");
+        let mut fxt = super::Fxt::new(Vec::<u8>::new());
+        fxt.intern(&long_name);
+        assert_eq!(framed_len(&fxt.buf), fxt.buf.len());
+        let (header, off) = records(&fxt.buf).next().unwrap();
+        let len = ((header >> 32) & 0x7fff) as usize;
+        assert_eq!(
+            &fxt.buf[off + 8..off + 8 + len],
+            &long_name.as_bytes()[..super::MAX_STRING_BYTES - 1]
+        );
+
+        let mut fxt = super::Fxt::new(Vec::<u8>::new());
+        for i in 0..(super::MAX_INTERNED_STRINGS + 5) {
+            let idx = fxt.intern(&format!("s{i}"));
+            assert!((1..=0x7fff).contains(&idx));
+            if i >= super::MAX_INTERNED_STRINGS {
+                assert_eq!(idx, super::OVERFLOW_STRING_INDEX);
+            }
+        }
+        assert_eq!(framed_len(&fxt.buf), fxt.buf.len());
     }
 }

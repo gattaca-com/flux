@@ -24,6 +24,7 @@ fn hole_closes_spanning_frames_and_records_a_missed_span() {
     let mut alloc_producer = Producer::from(dir.ring::<AllocSample>("drainer-test"));
     let mut thread = ThreadDrainer::open(&dir, "drainer-test", 1).unwrap();
     let mut names = FxHashMap::default();
+    let mut names_bytes = 0;
 
     let mut push = |mark: Mark, allocated: u64| {
         mark_producer.produce(&mark);
@@ -32,21 +33,21 @@ fn hole_closes_spanning_frames_and_records_a_missed_span() {
 
     push(Mark::from_parts(1, 10, true), 100);
     push(Mark::from_parts(2, 20, true), 200);
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 0);
+    thread.poll(&mut names, &mut names_bytes, &NoResolver, &SocketClocks::identity(), 0);
 
     // Lap both rings, then recover: everything produced so far after the
     // two retained opens — including close(2)/close(1) — is a hole.
     for _ in 0..RING_CAPACITY as u64 + 5 {
         push(Mark::from_parts(3, 30, true), 300);
     }
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 0);
+    thread.poll(&mut names, &mut names_bytes, &NoResolver, &SocketClocks::identity(), 0);
 
     // First post-hole events: an unmatched close (its open was lost), then
     // a clean frame.
     push(Mark::from_parts(9, 40, false), 900);
     push(Mark::from_parts(4, 50, true), 1000);
     push(Mark::from_parts(4, 60, false), 1100);
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 0);
+    thread.poll(&mut names, &mut names_bytes, &NoResolver, &SocketClocks::identity(), 0);
 
     let events: Vec<_> = thread.events.marks.iter().map(|m| (m.id, m.is_open(), m.ts)).collect();
     assert_eq!(events, [
@@ -320,6 +321,7 @@ fn short_top_level_frames_are_discarded() {
     let mut alloc_producer = Producer::from(dir.ring::<AllocSample>("filter-test"));
     let mut thread = ThreadDrainer::open(&dir, "filter-test", 1).unwrap();
     let mut names = FxHashMap::default();
+    let mut names_bytes = 0;
 
     let mut push = |mark: Mark, allocated: u64| {
         mark_producer.produce(&mark);
@@ -338,7 +340,7 @@ fn short_top_level_frames_are_discarded() {
     push(Mark::from_parts(1, 2000 + LONG, false), 800);
     // Trailing frame with no close yet: kept.
     push(Mark::from_parts(3, 3_000_000_000, true), 900);
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 1000);
+    thread.poll(&mut names, &mut names_bytes, &NoResolver, &SocketClocks::identity(), 1000);
 
     let events: Vec<_> = thread.events.marks.iter().map(|m| (m.id, m.is_open(), m.ts)).collect();
     assert_eq!(events, [
@@ -366,6 +368,7 @@ fn overlapping_closes_split_and_reopen_to_stay_lifo() {
     let mut alloc_producer = Producer::from(dir.ring::<AllocSample>("overlap-test"));
     let mut thread = ThreadDrainer::open(&dir, "overlap-test", 1).unwrap();
     let mut names = FxHashMap::default();
+    let mut names_bytes = 0;
 
     let mut push = |mark: Mark, allocated: u64| {
         mark_producer.produce(&mark);
@@ -376,7 +379,7 @@ fn overlapping_closes_split_and_reopen_to_stay_lifo() {
     push(Mark::from_parts(2, 20, true), 200);
     push(Mark::from_parts(99, 25, false), 250); // unmatched close while [1, 2] are open
     push(Mark::from_parts(1, 30, false), 300);
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 1000);
+    thread.poll(&mut names, &mut names_bytes, &NoResolver, &SocketClocks::identity(), 1000);
 
     // Frame 1 completed (with frame 2 split across it); frame 2 stays in-flight
     // starting at its synthetic reopen so a dump can release frame 1 alone, and
@@ -386,7 +389,7 @@ fn overlapping_closes_split_and_reopen_to_stay_lifo() {
     assert_eq!(thread.unmatched_closes, 1);
 
     push(Mark::from_parts(2, 40, false), 400);
-    thread.poll(&mut names, &NoResolver, &SocketClocks::identity(), 1000);
+    thread.poll(&mut names, &mut names_bytes, &NoResolver, &SocketClocks::identity(), 1000);
 
     let events: Vec<_> = thread.events.marks.iter().map(|m| (m.id, m.is_open(), m.ts)).collect();
     assert_eq!(events, [
@@ -400,4 +403,41 @@ fn overlapping_closes_split_and_reopen_to_stay_lifo() {
     let allocated: Vec<_> = thread.events.alloc.iter().map(|a| a.allocated).collect();
     assert_eq!(allocated, [100, 200, 300, 300, 300, 400]);
     assert!(thread.open_ids.is_empty());
+}
+
+#[test]
+fn retained_bytes_counts_pending_open_ids_and_resolved_names() {
+    struct LongNameResolver;
+    impl FrameResolver for LongNameResolver {
+        fn resolve(&self, id: u64, _len: u16) -> Option<String> {
+            Some(format!("frame_{id}_{}", "x".repeat(200)))
+        }
+    }
+
+    let guard = ShmemGuard::new();
+    let dir = QueueDir::new(guard.app());
+    let mut alloc_producer = Producer::from(dir.ring::<AllocSample>("mem-test"));
+    let mut mark_producer = Producer::from(dir.ring::<Mark>("mem-test"));
+    let mut drainer = EventsDrainer::new(dir, Schema::empty());
+
+    let baseline = drainer.retained_bytes();
+    for i in 1..=64u64 {
+        mark_producer.produce(&Mark::from_parts(i, i * 10, true));
+    }
+    drainer.poll(&LongNameResolver);
+    let after_pending = drainer.retained_bytes();
+    assert!(
+        after_pending >= baseline + 64 * size_of::<Mark>(),
+        "pending marks should be counted: baseline={baseline} after_pending={after_pending}"
+    );
+
+    for _ in 1..=64u64 {
+        alloc_producer.produce(&AllocSample { allocated: 1, freed: 0 });
+    }
+    drainer.poll(&LongNameResolver);
+    let after_join = drainer.retained_bytes();
+    assert!(
+        after_join >= 64 * 200 + 64 * size_of::<u64>(),
+        "symbol names and open_ids should be counted: after_join={after_join}"
+    );
 }
