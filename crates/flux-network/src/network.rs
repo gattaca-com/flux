@@ -575,6 +575,21 @@ impl DerefMut for Network {
     }
 }
 
+/// Returns the owned `mio::Poll` descriptor for socket readiness waits.
+///
+/// Readiness on this descriptor covers socket events only; internal timers
+/// (reconnects, handshakes, backlog timeouts, and UDP ticks) require a separate
+/// wake deadline when parking.
+#[cfg(unix)]
+impl AsRawFd for Network {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        let Poller::Owned(poll) = &self.core.poller else {
+            unreachable!("a Network always owns its poll")
+        };
+        poll.as_raw_fd()
+    }
+}
+
 impl Network {
     /// Reads framed payloads directly into this dcache. Drain with
     /// `poll_with_produce`; raw TCP groups cannot use this receive mode.

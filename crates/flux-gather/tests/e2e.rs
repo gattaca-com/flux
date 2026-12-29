@@ -812,3 +812,145 @@ fn non_blob_peer_is_disconnected() {
     receiver.join().expect("receiver thread");
     cleanup_shmem(recv_base.path());
 }
+
+#[cfg(feature = "park")]
+struct OneShotHandler {
+    got: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "park")]
+impl Tile<RecvSpine> for OneShotHandler {
+    fn loop_body(&mut self, adapter: &mut SpineAdapter<RecvSpine>) {
+        if self.got.load(Ordering::Acquire) {
+            adapter.request_stop_scope();
+        }
+    }
+}
+
+#[cfg(feature = "park")]
+impl BlobHandler<RecvSpine, TestMeta> for OneShotHandler {
+    fn on_blob(
+        &mut self,
+        _meta: &TestMeta,
+        _blob: &Blob,
+        _producers: &mut <RecvSpine as flux::spine::FluxSpine>::Producers,
+    ) {
+        self.got.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "park")]
+struct ReceiverGuard {
+    stop_flag: Option<Arc<AtomicUsize>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "park")]
+impl Drop for ReceiverGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(1, Ordering::Release);
+            flux::park::SIGNAL.signal();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(feature = "park")]
+#[test]
+fn parked_blob_receiver_wakes_on_incoming_tcp() {
+    let _port = PORT_LOCK.lock().unwrap();
+    let recv_base = tempfile::tempdir().expect("recv base");
+    let _recv_shmem = ShmemGuard(recv_base.path().to_path_buf());
+    let addr = free_loopback();
+
+    let got = Arc::new(AtomicBool::new(false));
+    let got_tile = Arc::clone(&got);
+    let base = recv_base.path().to_path_buf();
+    let (flag_tx, flag_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let receiver = std::thread::spawn(move || {
+        let spine = RecvSpine::new_with_base_dir(&base, None);
+        spine.start(None, None, |scoped| {
+            let _ = flag_tx.send(Arc::clone(&scoped.stop_flag));
+            attach_tile(
+                BlobReceiver::new(addr),
+                scoped,
+                TileConfig::background(None, None).with_park(),
+            );
+            attach_tile(
+                BlobConsumer::new(OneShotHandler { got: got_tile }),
+                scoped,
+                TileConfig::background(None, None).with_park(),
+            );
+        });
+        cleanup_shmem(&base);
+        let _ = done_tx.send(());
+    });
+    let stop_flag =
+        flag_rx.recv_timeout(StdDuration::from_secs(5)).expect("receiver spine never started");
+    // Dropped before `_recv_shmem` and `_port` so the receiver always stops and
+    // joins cleanly on any assertion failure.
+    let mut receiver_guard = ReceiverGuard { stop_flag: Some(stop_flag), handle: Some(receiver) };
+
+    let deadline = Instant::now() + StdDuration::from_secs(5);
+    let mut stream = loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => break stream,
+            Err(_) if Instant::now() < deadline => std::thread::yield_now(),
+            Err(err) => panic!("couldn't connect to parked BlobReceiver: {err}"),
+        }
+    };
+
+    // Wait until BlobReceiver enters sleep so the test exercises waking from an
+    // idle wait on incoming TCP traffic.
+    #[cfg(target_os = "linux")]
+    {
+        let park_deadline = Instant::now() + StdDuration::from_secs(2);
+        let mut parked = false;
+        while Instant::now() < park_deadline {
+            parked = fs::read_dir("/proc/self/task").into_iter().flatten().flatten().any(|entry| {
+                fs::read_to_string(entry.path().join("comm"))
+                    .ok()
+                    .is_some_and(|c| c.trim() == "BlobReceiver") &&
+                    fs::read_to_string(entry.path().join("stat"))
+                        .ok()
+                        .and_then(|s| {
+                            s.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with('S'))
+                        })
+                        .unwrap_or(false)
+            });
+            if parked {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(parked, "BlobReceiver never parked before TCP frame was sent");
+    }
+
+    let mut cache = BlobCache::new();
+    cache.push(&InternalMessage::new(flux_timing::TrackingTimestamp::default(), Price {
+        id: 7,
+        value: 9,
+    }));
+    let meta = test_meta(1, 1);
+    let mut payload = Vec::new();
+    cache.flush(&meta, 1, |blob| payload = blob.as_bytes().to_vec());
+    assert!(!payload.is_empty());
+
+    let mut frame = Vec::with_capacity(12 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&0u64.to_le_bytes());
+    frame.extend_from_slice(&payload);
+    stream.write_all(&frame).expect("send blob frame");
+    stream.flush().expect("flush blob frame");
+
+    done_rx
+        .recv_timeout(StdDuration::from_secs(5))
+        .expect("parked BlobReceiver did not wake on incoming TCP frame");
+    receiver_guard.handle.take().unwrap().join().expect("receiver thread");
+    receiver_guard.stop_flag = None;
+    assert!(got.load(Ordering::Acquire));
+}

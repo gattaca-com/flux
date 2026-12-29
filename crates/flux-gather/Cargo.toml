@@ -26,6 +26,10 @@ spine-derive.workspace = true
 tempfile.workspace = true
 type-hash-derive.workspace = true
 
+[features]
+default = []
+park = ["flux/park"]
+
 [package.metadata.cargo-machete]
 # type-hash: only enables `mio`, so `Token` queues have a `TypeHash`.
 ignored = ["serde", "type-hash"]

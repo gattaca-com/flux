@@ -1,4 +1,9 @@
-use std::{marker::PhantomData, net::SocketAddr};
+use std::{
+    marker::PhantomData,
+    net::SocketAddr,
+    os::fd::{AsRawFd, RawFd},
+    time::Instant,
+};
 
 use flux::{
     spine::{
@@ -57,6 +62,13 @@ where
         driver.listen(group, self.listen).expect("gather receiver couldn't listen");
         self.driver = Some(driver);
         true
+    }
+
+    fn wait_sources(&mut self, fds: &mut Vec<RawFd>) -> Option<Instant> {
+        if let Some(driver) = &self.driver {
+            fds.push(driver.as_raw_fd());
+        }
+        None
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<S>) {
@@ -127,6 +139,10 @@ where
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<S>) -> bool {
         self.handler.try_init(adapter)
+    }
+
+    fn wait_sources(&mut self, fds: &mut Vec<RawFd>) -> Option<Instant> {
+        self.handler.wait_sources(fds)
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<S>) {

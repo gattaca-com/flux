@@ -218,8 +218,9 @@ impl Signal {
 
         #[cfg(not(target_os = "linux"))]
         {
-            // Acquire lock to avoid race conditions with wait, though Condvar::notify_all
-            // itself doesn't require the lock to be held.
+            // Lock the waiter mutex after advancing `counter` so `notify_all`
+            // cannot land between a waiter's counter check and `cond.wait`.
+            let _guard = self.mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.cond.notify_all();
         }
 

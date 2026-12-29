@@ -77,9 +77,15 @@ impl TileConfig {
         self
     }
 
-    /// Parks the tile when a loop does no work. It wakes on a spine producer
-    /// signal and, on Linux, on what it reports in [`Tile::wait_sources`].
-    /// Elsewhere a tile that reports any fd or deadline does not park.
+    /// Parks the tile when a loop does no work. It wakes on an in-process spine
+    /// producer signal and, on Linux, on what it reports in
+    /// [`Tile::wait_sources`]. Elsewhere a tile that reports any fd or deadline
+    /// does not park.
+    ///
+    /// Producer signals are process-local, so a tile consuming from a
+    /// cross-process shared queue will not be woken by an external producer
+    /// unless it reports a deadline or wait source in [`Tile::wait_sources`] or
+    /// does not park.
     pub fn with_park(mut self) -> Self {
         self.park = true;
         self
@@ -185,7 +191,7 @@ fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_f
     let mut waiter = None;
 
     while !runnable.try_init() {
-        if stop_flag.load(Ordering::Relaxed) != 0 {
+        if stop_flag.load(Ordering::Acquire) != 0 {
             runnable.teardown();
             info!("Tile exited before initialisation. teardown complete");
             return;
@@ -202,7 +208,7 @@ fn run<M: Runnable>(name: TileName, mut runnable: M, config: &TileConfig, stop_f
     loop {
         let worked = runnable.turn();
 
-        if stop_flag.load(Ordering::Relaxed) != 0 {
+        if stop_flag.load(Ordering::Acquire) != 0 {
             break;
         }
 

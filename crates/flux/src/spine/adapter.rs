@@ -58,7 +58,7 @@ impl<S: FluxSpine> SpineAdapter<S> {
     #[inline]
     pub fn request_stop_scope(&self) {
         if let Some(f) = &self.stop_flag {
-            f.store(SIGINT as usize, Ordering::Relaxed);
+            f.store(SIGINT as usize, Ordering::Release);
             #[cfg(feature = "park")]
             crate::park::SIGNAL.signal();
         }

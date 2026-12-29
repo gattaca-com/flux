@@ -1,3 +1,5 @@
+#[cfg(feature = "park")]
+use std::sync::{Mutex, Once, Weak};
 use std::{
     panic::PanicHookInfo,
     sync::{
@@ -19,14 +21,56 @@ pub struct ScopedSpine<'a, 'b: 'a, S> {
     pub stop_flag: Arc<AtomicUsize>,
 }
 
+#[cfg(feature = "park")]
+static PARK_STOP_FLAGS: Mutex<Vec<Weak<AtomicUsize>>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "park")]
+static PARK_SIGNAL_WATCHER: Once = Once::new();
+
+#[cfg(feature = "park")]
+fn register_park_signal_watcher(stop_flag: &Arc<AtomicUsize>) {
+    {
+        let mut flags = PARK_STOP_FLAGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        flags.retain(|w| w.strong_count() > 0);
+        flags.push(Arc::downgrade(stop_flag));
+    }
+    PARK_SIGNAL_WATCHER.call_once(|| {
+        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGQUIT])
+            .expect("register park signal watcher");
+        thread::Builder::new()
+            .name("flux-sig-park".to_owned())
+            .spawn(move || {
+                for sig in signals.forever() {
+                    // Publish `sig` with Release before `SIGNAL.signal()` so
+                    // tiles waking from `park` are guaranteed to observe it,
+                    // including spines whose `register_usize` action runs after
+                    // this watcher's pipe write.
+                    let mut flags =
+                        PARK_STOP_FLAGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    flags.retain(|weak| {
+                        weak.upgrade().is_some_and(|flag| {
+                            flag.store(sig as usize, Ordering::Release);
+                            true
+                        })
+                    });
+                    drop(flags);
+                    crate::park::SIGNAL.signal();
+                }
+            })
+            .expect("spawn park signal watcher");
+    });
+}
+
 // Note: this is unecassary if every thread in a process runs as a tile.
 // We just have this here in case the process runs some threads as
 // non-tiles
 fn spawn_signal_handler_fallback(stop_flag: Arc<AtomicUsize>, grace: Duration) {
     thread::spawn(move || {
         loop {
-            let sig = stop_flag.load(Ordering::Relaxed);
+            let sig = stop_flag.load(Ordering::Acquire);
             if sig != 0 {
+                #[cfg(feature = "park")]
+                crate::park::SIGNAL.signal();
                 thread::sleep(grace);
                 let _ = signal_hook::low_level::emulate_default_handler(sig as libc::c_int);
             }
@@ -42,7 +86,7 @@ fn setup_panic_hook(
 ) {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
-        stop_flag.store(SIGINT as usize, Ordering::Relaxed);
+        stop_flag.store(SIGINT as usize, Ordering::Release);
         #[cfg(feature = "park")]
         crate::park::SIGNAL.signal();
         if let Some(on_panic) = &on_panic {
@@ -73,6 +117,9 @@ impl<'a, 'b: 'a, S> ScopedSpine<'a, 'b, S> {
             .expect("register SIGINT");
         signal_flag::register_usize(SIGQUIT, Arc::clone(&stop_flag), SIGQUIT_U)
             .expect("register SIGQUIT");
+
+        #[cfg(feature = "park")]
+        register_park_signal_watcher(&stop_flag);
 
         setup_panic_hook(Arc::clone(&stop_flag), on_panic);
         if let Some(grace) = custom_signal_handler {
