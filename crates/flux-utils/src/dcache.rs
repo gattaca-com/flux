@@ -60,13 +60,14 @@ unsafe impl Sync for DCache {}
 const CACHELINE: usize = 64;
 
 impl DCache {
-    /// Minimum dcache capacity for the epoch check in `consume_dcache` to be
+    /// Minimum dcache capacity for the queue seqlock epoch check to be
     /// sufficient: a region is only reused once the seqlock version of the
     /// queue slot that refers to it has changed.
     ///
-    /// Room for `queue_depth` messages of `mtu` bytes, for the next one, whose
-    /// payload is written before it is published over the oldest slot, and for
-    /// what is skipped where a message would wrap, which is less than one more.
+    /// Assumes payloads are at most `mtu` bytes and at most one write is
+    /// in flight at a time, published in order without abandoned reservations:
+    /// room for `queue_depth` queued messages, the next message written before
+    /// publishing over the oldest slot, and less than one more skipped at wrap.
     pub fn required_capacity(queue_depth: usize, mtu: usize) -> usize {
         (queue_depth + 2) * Self::next_multiple_of_64(mtu)
     }
@@ -313,19 +314,23 @@ mod tests {
 
     #[test]
     fn a_message_outlives_the_queue_depth() {
-        for (depth, mtu) in [(1, 64), (2, 320), (8, 448), (16, 3840), (64, 1008)] {
-            let dc = DCache::new(DCache::required_capacity(depth, mtu).next_power_of_two());
-            for first in (64..=mtu).step_by(64) {
-                let _ = dc.write(first, |s| s.fill(0)).unwrap();
-                let held = dc.write(mtu, |s| s.fill(1)).unwrap();
-                // The last of these is written before the queue slot of `held` is
-                // reused, so a reader of `held` can't tell yet.
-                for _ in 0..depth {
-                    dc.write(mtu, |s| s.fill(2)).unwrap();
-                }
-                let intact = dc.map(held, |s| s.iter().all(|&b| b == 1)).unwrap();
-                assert!(intact, "depth {depth}, mtu {mtu}, first {first}");
+        // mtu=129 rounds to 192: (depth + 1) * 192 and (depth + 2) * 129 both
+        // round to 1024, where start=128 wraps the last write onto `held`.
+        let (depth, mtu) = (4, 129);
+        let cap = DCache::required_capacity(depth, mtu).next_power_of_two();
+        for start in (0..cap).step_by(CACHELINE) {
+            let dc = DCache::new(cap);
+            if start > 0 {
+                dc.write(start, |s| s.fill(0)).unwrap();
             }
+            let held = dc.write(mtu, |s| s.fill(1)).unwrap();
+            // The last write runs before `held`'s queue slot is reused, so a
+            // reader checking that slot's version cannot detect an overwrite yet.
+            for _ in 0..depth {
+                dc.write(mtu, |s| s.fill(2)).unwrap();
+            }
+            let intact = dc.map(held, |s| s.iter().all(|&b| b == 1)).unwrap();
+            assert!(intact, "depth {depth}, mtu {mtu}, start {start}");
         }
     }
 
