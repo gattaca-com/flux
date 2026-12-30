@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering, fence},
     },
     time::{Duration, Instant},
 };
@@ -1242,7 +1242,10 @@ impl<T: Copy> ConsumerBare<T> {
 
     #[inline]
     pub fn slot_version(&self, slot_pos: usize) -> u64 {
-        self.queue.load(slot_pos).version.load(Ordering::Acquire)
+        // Ensure prior dcache payload reads complete before re-reading the
+        // slot version on weakly ordered architectures.
+        fence(Ordering::Acquire);
+        self.queue.load(slot_pos).version.load(Ordering::Relaxed)
     }
 
     /// Blocking consume
