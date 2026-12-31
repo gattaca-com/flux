@@ -896,6 +896,11 @@ impl UdpPeer {
         self.connected
     }
 
+    #[inline]
+    pub(crate) fn last_recv(&self) -> Instant {
+        self.last_recv
+    }
+
     /// Outbound peers own their socket under their own token.
     #[inline]
     pub(crate) fn is_outbound(&self) -> bool {

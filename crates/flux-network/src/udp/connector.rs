@@ -592,6 +592,10 @@ impl UdpManager {
         self.peers.iter().filter(|p| p.is_outbound() && !p.is_connected()).map(|p| p.token)
     }
 
+    pub(crate) fn last_recv(&self, token: Token) -> Option<Instant> {
+        self.peers.iter().find(|p| p.token == token && p.is_connected()).map(UdpPeer::last_recv)
+    }
+
     pub(crate) fn force_reconnect(&mut self, registry: &Registry) {
         let now = Instant::now();
         if self.unbound != 0 {

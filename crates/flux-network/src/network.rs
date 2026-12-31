@@ -7,7 +7,7 @@ use std::{
 };
 
 use flux::spine::{SpineProducerWithDCache, SpineProducers};
-use flux_timing::{Duration, Nanos};
+use flux_timing::{Duration, Instant, Nanos};
 use flux_utils::{DCachePtr, DCacheRef};
 use mio::{Events, Poll, Registry, Token};
 use rustc_hash::FxHashMap;
@@ -1191,6 +1191,19 @@ impl NetworkCore {
         match &self.groups[group.0] {
             GroupState::Tcp(tcp) => tcp.queued_bytes(token),
             GroupState::Udp(_) | GroupState::UdpV2(_) | GroupState::PubSub(_) => 0,
+        }
+    }
+
+    /// Time of the last valid datagram received from a connected UDP peer,
+    /// including control packets such as acks and heartbeats. Returns `None`
+    /// for unknown, disconnected, or non-UDP tokens.
+    pub fn last_recv(&self, token: Token) -> Option<Instant> {
+        let group = self.route(token)?;
+        match &self.groups[group.0] {
+            GroupState::Tcp(_) => None,
+            GroupState::Udp(udp) => udp.last_recv(token),
+            GroupState::UdpV2(udp) => udp.last_recv(token),
+            GroupState::PubSub(pubsub) => pubsub.last_recv(token),
         }
     }
     pub fn currently_disconnected(&self) -> impl Iterator<Item = Token> + '_ {

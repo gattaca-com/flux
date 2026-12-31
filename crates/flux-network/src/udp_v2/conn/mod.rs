@@ -160,6 +160,10 @@ impl State {
         self.endpoints.is_empty()
     }
 
+    pub(crate) fn last_recv(&self, token: Token) -> Option<Instant> {
+        self.peers.iter().find(|p| p.token == token && p.connected).map(|p| p.last_recv)
+    }
+
     pub(crate) fn max_message_size(&self) -> usize {
         self.config.udp.max_message_size
     }
