@@ -1,6 +1,6 @@
 use std::{io, net::SocketAddr};
 
-use flux_timing::Duration;
+use flux_timing::{Duration, Instant};
 use flux_utils::DCache;
 use mio::{Registry, Token, event::Event as MioEvent};
 
@@ -59,6 +59,13 @@ impl PubSubGroup {
         match &self.role {
             Role::Publisher(state) => state.tick_interval(),
             Role::Subscriber(state) => state.tick_interval(),
+        }
+    }
+
+    pub(crate) fn last_recv(&self, token: Token) -> Option<Instant> {
+        match &self.role {
+            Role::Publisher(state) => state.last_recv(token),
+            Role::Subscriber(state) => state.last_recv(token),
         }
     }
 

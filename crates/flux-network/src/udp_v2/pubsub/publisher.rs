@@ -756,6 +756,10 @@ impl PublisherState {
         self.config.udp.min_rto / 2
     }
 
+    pub(super) fn last_recv(&self, token: Token) -> Option<Instant> {
+        self.recipients.iter().find(|r| r.token == token).map(|r| r.last_recv)
+    }
+
     fn drain_unsubscribed<F>(&mut self, deliver: &mut F) -> bool
     where
         F: for<'a> FnMut(Event<RxPayload<'a>>),

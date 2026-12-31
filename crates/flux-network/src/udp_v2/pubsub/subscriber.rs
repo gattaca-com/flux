@@ -226,6 +226,10 @@ impl SubscriberState {
         self.subscriptions.is_empty()
     }
 
+    pub(super) fn last_recv(&self, token: Token) -> Option<Instant> {
+        self.subscriptions.iter().find(|s| s.token() == token && s.connected).map(|s| s.last_recv)
+    }
+
     /// A token whose socket couldn't open is returned retired, like a
     /// two-way connection's.
     pub(super) fn subscribe(
